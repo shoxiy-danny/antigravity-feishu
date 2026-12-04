@@ -1,12 +1,13 @@
 <p align="center">
-  <img src="assets/hero.jpg" width="100%" alt="antigravity-feishu — Run Google Antigravity CLI natively inside Feishu / Lark">
+  <img src="assets/hero.jpg" width="100%" alt="antigravity-feishu — One VPS. Your Feishu. A 24/7 Personal Agent powered by Google Antigravity CLI">
 </p>
 
 <h1 align="center">antigravity-feishu</h1>
-<p align="center"><strong>把 Google Antigravity CLI 搬进飞书——原生 ACP 驱动、2.0 卡片、跑中插话、零延迟额度、多 Bot 常驻</strong></p>
-<p align="center"><em>Run Google Antigravity CLI (<code>agy</code>) natively inside Feishu / Lark over official ACP stdio — zero token scraping, zero build step, 1 runtime dependency.</em></p>
+<p align="center"><strong>一台 VPS + 你的飞书，立享 7×24 私人 Agent——Google Antigravity CLI 原生驱动</strong></p>
+<p align="center"><em>One VPS. Your Feishu / Lark. An always-on Personal Agent over official ACP stdio — zero token scraping, zero Docker bloat, 1 runtime dependency.</em></p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Personal_Agent-1_VPS_%2B_Feishu-0ea5e9" alt="Personal Agent">
   <img src="https://img.shields.io/badge/protocol-Official_ACP_stdio-3370ff" alt="ACP stdio">
   <img src="https://img.shields.io/badge/UI-Feishu_%2F_Lark_Card_2.0-1ea653" alt="Feishu Card 2.0">
   <img src="https://img.shields.io/badge/deps-1_runtime_dep-0f172a" alt="1 runtime dep">
@@ -28,13 +29,15 @@
 <a id="中文"></a>
 # 中文
 
-如果你订阅了 Google AI Pro、习惯用 **Antigravity CLI（`agy`）** 干活，又想把它做成一台 7×24 在线的云端同事、随时在手机和电脑飞书里直接派活——市面上的桥通常会在三个地方让你犹豫：
+> **一台普通 VPS（或 Mac mini）+ 你的飞书 + Google AI Pro 订阅 = 属于你自己的 7×24 Personal Agent。**
 
-1. **账号风险**：靠抓 OAuth Token 做成 OpenAI/Anthropic 反代，踩中服务条款红线。
-2. **安全裸奔**：直接 `--dangerously-skip-permissions` 全放行，AI 一条失控的 `rm -rf` 或 `git reset --hard` 就能清掉整个工作区。
-3. **聊感割裂**：一团纯文本刷屏、工具过程卡死在「思考中…」、不知道双池配额还剩多少、任务跑一半想补一句话只能硬等或强杀。
+最近各种自托管 **Personal Agent**（像常驻在聊天软件里、能替你跑代码、查资料、管文件、发报告、做完主动叫你的私人 AI 同事）特别火——但真正上手通常会撞上三堵墙：
 
-**`antigravity-feishu`** 直接从飞书原生长出来：通过 Google 官方支持的 **ACP（Agent Client Protocol）** 本地 stdio 协议拉起未经修改的 `agy acp --stdio`，**不开公网端口、不碰 OAuth 令牌、纯 Node ESM 零编译（运行时仅 1 个飞书 SDK 依赖）**，把进度折叠、双池额度、跑中插话、提问卡、高危审批、多 Bot 并行和出站发文件全部做进飞书 Schema 2.0 卡片。
+1. **账单与框架太重**：要么按 Token 付费一月烧掉几百刀 API 账单，要么得伺候一整套 Docker / 数据库 / 自拼 Agent Loop，跑起来笨重且能力不如官方旗舰 CLI。
+2. **账号与安全裸奔**：不少第三方桥靠抓 OAuth Token 做反代踩条款红线，或者直接 `--dangerously-skip-permissions` 全放行，AI 一条失控的 `rm -rf` 就能清空工作区。
+3. **手机聊感割裂**：一团纯文本刷屏、工具过程卡死在「思考中…」、看不到双池配额余量、任务跑一半想补一句话只能干等或强杀。
+
+**`antigravity-feishu`** 用最克制的架构解决全部痛点：在你的 VPS 上直接拉起未经修改的官方 **Google Antigravity CLI（`agy acp --stdio`）**——不用写一行 Agent 循环，直接继承旗舰 **Gemini 4 + Claude 5.5**、原生 Skills / Rules / MCP 与视觉能力；**不开公网端口、不碰 OAuth 令牌、纯 Node ESM 零编译（运行时仅 1 个飞书 SDK 依赖）**，把进度折叠、双池额度、跑中插话、提问卡、高危审批、多 Bot 分身和出站发文件全部做进飞书 Schema 2.0 卡片。
 
 <p align="center">
   <img src="assets/cards.png" width="100%" alt="Feishu Schema 2.0 Cards: Progress & Done Quota HUD, ACP Interactive Ask Card, Recursive Shell Guard Card, Dual-Pool Usage & Model Picker">
@@ -54,7 +57,7 @@
 | **模型与强度切换** | 手打长模型 ID，设错强度档位直接报错 | `/model` 一屏直切 + **按模型真实能力自动顶到最高思考档** + `/opus <任务>` **单轮临切自动回切** |
 | **出站发文件与提醒** | 在回复正文里夹正则魔法标签，易污染输出 | **内置回环 HTTP MCP**（随机端口 + Bearer 令牌）原生暴露 `send_file` / `rename_session` / `buzz_user` |
 | **多身份并行** | 一个进程只能绑 1 个 Bot | **单进程 + 单 `agy` 托管 1–4 个独立飞书 Bot**（3 并发实测 ~267MB），`appId::chatId` 全隔离防抢占 |
-| **部署与依赖体积** | TypeScript 编译链 + 多层网关依赖 | **纯 Node ESM 零编译，仅 1 个运行时依赖**，附 Linux systemd / macOS launchd 一键安装与代理包装脚本 |
+| **部署与依赖体积** | TypeScript 编译链 + 多层网关 / 容器依赖 | **纯 Node ESM 零编译，仅 1 个运行时依赖**，一台普通 VPS 5 分钟跑起 7×24 私人 Agent（附 Linux systemd / macOS launchd 一键安装） |
 
 ---
 
@@ -83,6 +86,10 @@
 - 运行中直接发文字、引用回复或附件（连发多图自动走 1.5s 短窗聚合），桥直接往同一 `sessionId` 发 ACP 并发 `session/prompt`，**在途工具不被打断**。
 - 旧进度卡原地迁出定格，插话后的新工具步骤自动在你的插话下方另开进度卡；多条连续插话按代际交棒，等到最后一条收口才打绿头 Done 卡。
 - 单轮临时切模型（`/opus ...`）、独立斜杠命令（`/compact`）、审批/提问卡挂起或并发槽满时自动退回排队，边界干净不乱套。
+
+<p align="center">
+  <img src="assets/steering-flow.png" width="100%" alt="Mid-Turn Steering and 24/7 Personal Agent Workflow: /opus single-turn override, outbound send_file PDF delivery, and in-app buzz alert">
+</p>
 
 ---
 
@@ -134,27 +141,18 @@
 - **引用回复自动带上下文**：在飞书里直接「引用回复」任意历史文本或卡片消息，桥自动拉取原消息正文拼进当前轮（带本地发送缓存减少 API 调用）。
 - **入站语音可选转写**：配置 `TRANSCRIBE_MCP_URL` 即可自动转写飞书 `.opus` 语音（本机回环直传路径，远程服务自动携带 `TRANSCRIBE_MCP_TOKEN` 先 `POST /files` 上传再转写）；未配置时平滑降级为传递本地 `.opus` 路径，不阻塞整轮。
 
-#### 12. 生产级常驻、带遗言自重启与代理分流
+#### 12. 生产级常驻、空闲自愈与带遗言自重启
 - **三层单实例防护**：Linux `systemd --user`（`KillMode=control-group`，停服务或 `SIGKILL` 同步收走 `agy` 子进程）+ 应用层 `O_EXCL` PID 文件锁 + 启动时清理 `PPID=1` 孤儿 `agy acp --stdio`（不误伤手动开的 TUI）。
 - **空闲回收 + 无感恢复**：空闲 30 分钟自动 `session/close` 释放内存，会话映射持久保存在 `logs/sessions.json`，下次发消息经 `session/load` 自动接回历史并还原模型与强度偏好。
 - **带遗言自重启**：`bash scripts/restart-bridge.sh "重启后继续核查日志"` 先做全量 JS 语法预检，原子写入 10 分钟过期的续跑遗言，再经 `systemd-run --user` 在独立 cgroup 内重启，新进程拉起后发青色「agy 已重启」卡片并自动投递遗言继续干活。
-- **代理/WARP 精准分流**：在需要代理出口的服务器上，将 `AGY_BIN` 指向 `examples/agy-proxy.sh`，仅让 `agy` 走代理而 Node 桥直连飞书，并预填 `NO_PROXY` 放行 `127.0.0.1` 避免拦截本地 MCP。
 
 ---
 
 ## 架构一览
 
-```text
-Feishu / Lark App (1..N independent apps)
-  ↕  WebSocket Persistent Connection (no public port / no webhook)
-antigravity-feishu (Node 20+ ESM, single process, 1 runtime dep)
-  ├── Outbound MCP on 127.0.0.1:<random> (Bearer token) -> send_file / rename_session / buzz_user
-  ├── Guard (guard.js) + Ask Manager (elicitation/create) + Progress/Quota State Machine
-  └── local stdio JSON-RPC 2.0 (Official ACP)
-        └─ agy acp --stdio (unmodified Antigravity CLI, optional proxy/WARP wrapper)
-             ├─ Global MCPs (~/.gemini/config/mcp_config.json) + optional extra MCP_SERVERS
-             └─ Model Runtime (Google AI Pro: Gemini 4 / Claude 5.5 / Orchestrator)
-```
+<p align="center">
+  <img src="assets/architecture.png" width="100%" alt="Architecture: One VPS, One Process, Your 24/7 Personal Agent over WebSocket and Official ACP stdio">
+</p>
 
 ---
 
@@ -168,7 +166,7 @@ antigravity-feishu (Node 20+ ESM, single process, 1 runtime dep)
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   agy   # 按提示完成 Google OAuth 登录并确认顶部显示账号权益
   ```
-  *(无头 VPS 建议在 `tmux` 里运行 `agy` 登录；若所在机房受地区限制，先通过 `examples/agy-proxy.sh` 走代理完成登录。)*
+  *(无头 VPS 建议在 `tmux` 里运行 `agy` 完成首次登录。)*
 - **（可选）`ffmpeg`**：仅当你需要让 `agy` 通过 `send_file(voice=true)` 发送飞书语音消息时安装。
 
 ### 2. 配置飞书自建应用
@@ -203,8 +201,6 @@ npm run install:service
 
 - **Linux**：自动生成并启用 `~/.config/systemd/user/antigravity-feishu.service`（无头服务器记得执行 `sudo loginctl enable-linger $USER` 让服务开机自启、退出 SSH 不掉线）。
 - **macOS**：自动生成并加载 `~/Library/LaunchAgents/com.antigravity.feishu.plist`。
-
-需要让 `agy` 单独走代理/WARP 时：复制 `examples/agy-proxy.sh`，按需调整代理端口和 `NO_PROXY`，在 `.env` 里设 `AGY_BIN=/绝对路径/agy-proxy.sh` 即可。
 
 ---
 
@@ -249,11 +245,11 @@ npm run install:service
 <a id="english"></a>
 # English
 
-**Drive Google Antigravity CLI (`agy`) natively from Feishu / Lark — headless, compliant, and built for daily 24/7 operation.**
+> **One VPS (or Mac mini) + Your Feishu / Lark + Google AI Pro = Your own 24/7 Personal Agent.**
 
-If you subscribe to Google AI Pro and want `agy` running continuously on a Linux VPS, Mac mini, or WSL box reachable from your phone, existing wrappers usually force painful trade-offs: scraping OAuth tokens into risky proxy servers, running with `--dangerously-skip-permissions` and zero guardrails, or dumping walls of unstructured text into chat without quota visibility.
+Always-on self-hosted **Personal Agents** that live directly inside your chat app—running code, managing files, researching the web, delivering reports, and pinging you when long tasks finish—are everywhere right now. Most setups, however, force painful trade-offs: burning hundreds of dollars a month on raw API bills, maintaining heavy Docker/database stacks with DIY agent loops, scraping OAuth tokens into risky proxies, or running with `--dangerously-skip-permissions` and zero safety guardrails.
 
-**`antigravity-feishu`** wraps the unmodified official **`agy acp --stdio`** runtime over Google's documented Agent Client Protocol (ACP). No public port, no webhook, no TypeScript build step, **1 runtime dependency** (`@larksuiteoapi/node-sdk`).
+**`antigravity-feishu`** takes the cleanest path possible: wrap the unmodified official **`agy acp --stdio`** runtime over Google's documented Agent Client Protocol (ACP) on your own machine. Inherit flagship **Gemini 4 + Claude 5.5**, native skills, rules, vision, and MCP out of the box—no public port, no webhook, no build step, and **1 runtime dependency** (`@larksuiteoapi/node-sdk`).
 
 ### Key Highlights
 
@@ -268,7 +264,7 @@ If you subscribe to Google AI Pro and want `agy` running continuously on a Linux
 9. **Multi-Bot Single Process** — Host 1–4 independent Feishu/Lark apps on one bridge + one `agy acp` process (~267MB RSS at 3 concurrent turns), isolated per `appId::chatId` with paginated `/resume` and cross-bot hijack protection.
 10. **Built-in Loopback Outbound MCP** — Zero public exposure: spawns a localhost random-port Streamable HTTP MCP server protected by a per-boot random Bearer token, injecting `send_file` (images ≤10MB, files ≤25MB, `ffmpeg` opus voice notes), `rename_session`, and `buzz_user` directly into `agy`.
 11. **Full Inbound Media & Reply Context** — Feeds images (including inline rich-text `post` images) directly into ACP native vision, inlines text files ≤512KB, resolves Feishu quoted messages into prompt context, and supports optional local or remote HTTP MCP voice transcription (`TRANSCRIBE_MCP_URL`).
-12. **Daemon-Ready & Self-Restart with Continue Prompt** — Three-layer single-instance safety (`systemd` `KillMode=control-group` + `O_EXCL` PID lock + orphan cleanup), 30-minute idle session eviction with `session/load` resume, detached self-restart (`scripts/restart-bridge.sh "next step"`), one-command Linux/macOS service installer (`npm run install:service`), and a ready-to-use proxy/WARP wrapper (`examples/agy-proxy.sh` with `NO_PROXY` preconfigured).
+12. **Daemon-Ready & Self-Restart with Continue Prompt** — Three-layer single-instance safety (`systemd` `KillMode=control-group` + `O_EXCL` PID lock + orphan cleanup), 30-minute idle session eviction with `session/load` resume, detached self-restart (`scripts/restart-bridge.sh "next step"`), and a one-command Linux/macOS service installer (`npm run install:service`).
 
 ### Quick Start
 
@@ -298,7 +294,6 @@ npm run install:service
 | [docs/feishu-setup.md](docs/feishu-setup.md) | Step-by-step Feishu / Lark app scopes, WebSocket events, card callbacks, and troubleshooting |
 | [docs/env.md](docs/env.md) | Complete environment variables table with defaults and tuning options |
 | [docs/commands.md](docs/commands.md) | Slash commands, mid-turn steering, and outbound MCP tool reference |
-| [examples/agy-proxy.sh](examples/agy-proxy.sh) | Route only `agy` through a proxy/WARP while keeping Feishu direct and loopback MCP intact |
 | [examples/GEMINI.md](examples/GEMINI.md) | Clean starter global rules for `~/.gemini/GEMINI.md` |
 
 ### License

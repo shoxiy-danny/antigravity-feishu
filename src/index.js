@@ -1170,7 +1170,7 @@ function friendlyError(err) {
     return 'agy 登录态可能失效，需要重新 OAuth 登录。'
   }
   if (/location|not supported|FAILED_PRECONDITION/i.test(msg)) {
-    return 'Google 拒绝了当前出口地区，请检查网络出口或代理配置。'
+    return 'Google 拒绝了当前地区访问，请检查账号地区与网络环境。'
   }
   if (/rate|429|quota|exceeded/i.test(msg)) {
     return '触到配额或限流了，等一会儿再试。'

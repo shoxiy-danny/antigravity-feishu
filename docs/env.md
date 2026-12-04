@@ -9,7 +9,7 @@ The bridge reads `.env` in the project root first, falling back to process envir
 | `FEISHU_BOT_NAME` | auto-fetched | Custom display name for the primary bot. |
 | `FEISHU_DOMAIN` | *(empty = Feishu CN)* | Set `lark` for international Lark (`open.larksuite.com`). |
 | `FEISHU_APP_ID_2` … `_N` | *(optional)* | Additional bots sharing the same bridge & `agy` process (pair with `FEISHU_APP_SECRET_N`, optional `FEISHU_BOT_NAME_N` / `FEISHU_DOMAIN_N`). |
-| `AGY_BIN` | `~/.local/bin/agy` or `agy` | Path to `agy` binary or proxy wrapper script (e.g. `examples/agy-proxy.sh`). |
+| `AGY_BIN` | `~/.local/bin/agy` or `agy` | Path to the `agy` binary. |
 | `AGY_CWD` | `$HOME` | Default working directory passed to `session/new` and `session/list`. |
 | `ENABLE_MCP` | `1` | Set `0` to disable extra session-injected MCP servers (built-in outbound `feishu` MCP stays active). |
 | `MCP_SERVERS_JSON` | *(empty)* | JSON array of extra ACP `mcpServers` injected per session. |
