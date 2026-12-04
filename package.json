@@ -1,0 +1,30 @@
+{
+  "name": "antigravity-feishu",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Headless Feishu / Lark bridge for Google Antigravity CLI (agy) over official ACP stdio — Schema 2.0 cards, mid-turn steering, quota HUD, interactive ask & guard approval cards, and multi-bot support.",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "antigravity-cli",
+    "agy",
+    "acp",
+    "agent-client-protocol",
+    "feishu",
+    "lark",
+    "ai-agent",
+    "headless",
+    "bot"
+  ],
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/guard-smoke.mjs && node test/outbound-smoke.mjs && node --test test/continue-file.test.mjs test/progress.test.mjs test/cards-2.0.test.mjs test/enhancements.test.mjs test/multibot.test.mjs test/ask.test.mjs",
+    "install:service": "bash scripts/install-service.sh"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0"
+  }
+}

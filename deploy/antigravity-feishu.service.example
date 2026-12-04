@@ -1,0 +1,33 @@
+[Unit]
+Description=Antigravity Feishu Bridge (Feishu / Lark <-> Antigravity CLI over ACP)
+Documentation=file:__WORK_DIR__/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__WORK_DIR__
+ExecStart=__NODE_BIN__ __WORK_DIR__/src/index.js
+
+# Auto-restart on crash without tight busy-looping
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+# Terminate both Node bridge and child `agy acp` process together on stop/kill
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Prevent inherited shell Feishu env vars from hijacking project .env
+UnsetEnvironment=FEISHU_APP_ID FEISHU_APP_SECRET FEISHU_APP_ID_2 FEISHU_APP_SECRET_2 FEISHU_APP_ID_3 FEISHU_APP_SECRET_3
+
+# Soft memory watermark (never hard-kills an active turn)
+MemoryHigh=900M
+
+StandardOutput=append:__WORK_DIR__/logs/service.log
+StandardError=append:__WORK_DIR__/logs/service.log
+
+[Install]
+WantedBy=default.target
