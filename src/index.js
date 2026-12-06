@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadConfig } from './config.js'
-import { AcpClient } from './acp-client.js'
+import { AcpClient, extractAutoReview, formatAutoReviewReason } from './acp-client.js'
 import { LarkBridge } from './lark.js'
 import {
   SessionStore,
@@ -34,6 +34,7 @@ import {
   modelAlias,
   modelAliasById,
   effortAlias,
+  effortsFor,
   topEffortFor,
   resolveTargetModel,
   resolveTargetEffort,
@@ -329,6 +330,12 @@ async function handleClientRequest(msg) {
     // MCP 工具：带 mcp_ 前缀（桥内嵌 feishu 工具及用户显式配置的 MCP）直接放行
     const isMcp = String(name).startsWith('mcp_')
     const danger = isMcp ? null : classifyDanger(name, args)
+    const autoReview = extractAutoReview(msg.params)
+    if (autoReview) {
+      let raw = ''
+      try { raw = JSON.stringify(autoReview).slice(0, 400) } catch { raw = String(autoReview) }
+      log('[autoReview]', logTag(routeKey), name || toolCall.title || '-', danger ? 'card' : 'allow', raw)
+    }
 
     if (!danger) {
       acp.respond(msg.id, { outcome: { outcome: 'selected', optionId: 'allow' } })
@@ -351,6 +358,7 @@ async function handleClientRequest(msg) {
       requestId: reqId,
       toolName: name || toolCall.title,
       reason: String(danger),
+      autoReviewReason: formatAutoReviewReason(autoReview),
     })
     const mid = await progress.afterSend(routeKey, () => bridge.sendCard(chatId, card))
     entry.cardMsgId = mid || ''
@@ -512,9 +520,11 @@ function saveSessionPrefs(routeKey, session) {
   if (!session) return
   const cur = store.get(routeKey)
   if (cur?.sessionId && cur.sessionId !== session.sessionId) return
+  const eff = currentEffort(session) || null
   store.patch(routeKey, {
     model: currentModelId(session) || null,
-    effort: currentEffort(session) || null,
+    effort: eff,
+    ...(eff ? { lastEffort: eff } : {}),
   })
 }
 
@@ -583,7 +593,10 @@ async function getSession(routeKey, { prefs = null } = {}) {
           const st = await acp.loadSession(rec.sessionId, { cwd: cfg.agyCwd, mcpServers: mcpServersFor(routeKey) })
           sidToRoute.set(rec.sessionId, routeKey)
           await acp.waitForCommands(rec.sessionId, { timeout: 3000 })
-          const savedPrefs = rec.model ? { model: rec.model, effort: rec.effort ?? null } : null
+          const savedEffort = rec.effort || rec.lastEffort || null
+          const savedPrefs = (rec.model || savedEffort)
+            ? { model: rec.model || null, effort: savedEffort }
+            : null
           await applySessionDefaults(rec.sessionId, savedPrefs)
           const fresh = acp.session(rec.sessionId) || st
           saveSessionPrefs(routeKey, fresh)
@@ -596,14 +609,21 @@ async function getSession(routeKey, { prefs = null } = {}) {
     }
     const st = await acp.newSession({ cwd: cfg.agyCwd, mcpServers: mcpServersFor(routeKey) })
     await acp.waitForCommands(st.sessionId, { timeout: 3000 })
-    await applySessionDefaults(st.sessionId, prefs)
+    const fallbackEffort = rec?.effort || rec?.lastEffort || null
+    const effectivePrefs = prefs || ((rec?.model || fallbackEffort)
+      ? { model: rec?.model || null, effort: fallbackEffort }
+      : null)
+    await applySessionDefaults(st.sessionId, effectivePrefs)
     const fresh = acp.session(st.sessionId) || st
+    const curEffort = currentEffort(fresh) || null
+    const lastEffort = curEffort || effectivePrefs?.effort || null
     sidToRoute.set(fresh.sessionId, routeKey)
     store.set(routeKey, {
       sessionId: fresh.sessionId,
       title: '',
       model: currentModelId(fresh) || null,
-      effort: currentEffort(fresh) || null,
+      effort: curEffort,
+      ...(lastEffort ? { lastEffort } : {}),
       ...(senderOf(routeKey) ? { senderId: senderOf(routeKey) } : {}),
     })
     log('[session] 新建', logTag(routeKey), fresh.sessionId.slice(0, 8), currentModelId(fresh) || '-', currentEffort(fresh) || '不分档')
@@ -621,7 +641,17 @@ function modelView(session) {
   }
 }
 
-// 开会话时把审批模式拉到最松，按偏好（如有，例如 /clear 继承）或默认策略设置模型和强度。
+function formatEffortText(session, view, effort, prevEffort = null) {
+  if (!effort) return '强度：不分档'
+  const label = view.effort || EFFORT_LABEL[effort] || effort
+  const supported = effortsFor(session, currentModelId(session))
+  if (prevEffort && prevEffort !== effort && !supported.includes(prevEffort)) {
+    return `强度：**${label}**（原 ${EFFORT_LABEL[prevEffort] || prevEffort} 不支持，已切最相近）`
+  }
+  return `强度：**${label}**`
+}
+
+// 开会话/恢复会话时把审批模式拉到最松，按偏好尽量继承模型和强度（不支持时切最相近档位）。
 // 各模型档位不同（Carbon / Claude 到 high，Orchestrator 不分档），所以每次都要按最终模型重算。
 async function applySessionDefaults(sessionId, prefs = null) {
   let st = acp.session(sessionId)
@@ -637,16 +667,13 @@ async function applySessionDefaults(sessionId, prefs = null) {
     }
   }
 
-  let modelMatched = true
   if (prefs?.model) {
     const plan = resolveTargetModel(st, prefs.model)
-    modelMatched = plan.matched
     if (plan.needSet && plan.targetModel) {
       try {
         await acp.setConfig(sessionId, 'model', plan.targetModel)
         log('[config] 继承模型 →', plan.targetModel)
       } catch (err) {
-        modelMatched = false
         log('[config] 继承模型失败，保留默认', plan.targetModel, err.message)
       }
     }
@@ -654,12 +681,17 @@ async function applySessionDefaults(sessionId, prefs = null) {
   }
 
   const targetModel = currentModelId(st)
-  const want = resolveTargetEffort(st, targetModel, prefs?.effort, { usePreferred: modelMatched })
+  const want = resolveTargetEffort(st, targetModel, prefs?.effort)
   const cur = st.configOptions?.find((c) => c.id === 'thought_level')?.currentValue
   if (want && cur !== want) {
     try {
       await acp.setConfig(sessionId, 'thought_level', want)
-      log('[config]', prefs?.effort && want === prefs.effort ? '继承强度 →' : '默认强度 →', want)
+      const reason = !prefs?.effort
+        ? '默认强度 →'
+        : want === prefs.effort
+          ? '继承强度 →'
+          : `相近强度(${prefs.effort}→${want}) →`
+      log('[config]', reason, want)
     } catch (err) {
       log('[config] 设置强度失败', want, err.message)
     }
@@ -1311,7 +1343,7 @@ async function handleCommand(routeKey, raw) {
     if (rec?.senderId) lastSender.set(routeKey, rec.senderId)
     const oldSt = rec?.sessionId ? acp.session(rec.sessionId) : null
     const prevModel = currentModelId(oldSt) || rec?.model || null
-    const prevEffort = oldSt ? currentEffort(oldSt) : (rec?.effort ?? null)
+    const prevEffort = (oldSt ? currentEffort(oldSt) : null) || rec?.effort || rec?.lastEffort || null
     const oldTitle = rec?.title ? `「${rec.title}」` : (rec?.sessionId ? '当前会话' : '')
     if (rec?.sessionId) {
       if (sidToRoute.get(rec.sessionId) === routeKey) {
@@ -1320,14 +1352,14 @@ async function handleCommand(routeKey, raw) {
       }
     }
     store.clear(routeKey)
-    const prefs = prevModel ? { model: prevModel, effort: prevEffort } : null
+    const prefs = (prevModel || prevEffort) ? { model: prevModel, effort: prevEffort } : null
     const st = await getSession(routeKey, { prefs })
     const view = modelView(st)
-    const effortText = view.effort ? `**${view.effort}**` : '不分档'
+    const effortLine = formatEffortText(st, view, currentEffort(st), prevEffort)
     const what = oldTitle ? `已清空${oldTitle}` : '已清空'
     await bridge.sendCard(chatId, lockedCard({
       title: '会话已清空',
-      body: `${what}，已建新会话 \`${st.sessionId.slice(0, 8)}\`。当前模型：**${view.model}** · 强度：${effortText}`,
+      body: `${what}，已建新会话 \`${st.sessionId.slice(0, 8)}\`。当前模型：**${view.model}** · ${effortLine}`,
       template: 'indigo',
     }))
     return true
@@ -1450,12 +1482,19 @@ async function onCardAction(appId, data) {
   if (act === 'cfg') {
     const st = await getSession(routeKey)
     const sid = st.sessionId
+    const prevRec = store.get(routeKey)
+    const freshBefore = acp.session(sid) || st
+    const prevEffort = currentEffort(freshBefore) || prevRec?.effort || prevRec?.lastEffort || null
     try {
       if (action.id === 'model' && action.v) {
         await acp.setConfig(sid, 'model', action.v)
-        const want = topEffortFor(acp.session(sid), action.v)
-        if (want) await acp.setConfig(sid, 'thought_level', want)
-        log('[config] 模型 →', logTag(routeKey), action.v, '强度 →', want || '不分档')
+        const afterModel = acp.session(sid) || freshBefore
+        const want = resolveTargetEffort(afterModel, action.v, prevEffort)
+        if (want && currentEffort(afterModel) !== want) {
+          await acp.setConfig(sid, 'thought_level', want)
+        }
+        const finalEffort = currentEffort(acp.session(sid) || afterModel)
+        log('[config] 模型 →', logTag(routeKey), action.v, '强度 →', finalEffort || '不分档')
       } else if (action.id === 'thought_level' && action.v) {
         await acp.setConfig(sid, 'thought_level', action.v)
         log('[config] 强度 →', logTag(routeKey), action.v)
@@ -1470,15 +1509,16 @@ async function onCardAction(appId, data) {
     saveSessionPrefs(routeKey, fresh)
     const view = modelView(fresh)
     const effort = currentEffort(fresh)
+    const effortLine = formatEffortText(fresh, view, effort, action.id === 'model' ? prevEffort : null)
     const locked = lockedCard({
       title: action.id === 'thought_level' ? '强度已切换' : '模型已切换',
-      body: effort ? `**${view.model}**　强度 \`${effort}\`` : `**${view.model}**`,
+      body: `**${view.model}** · ${effortLine}`,
       template: 'turquoise',
     })
     collapseCfgCard(routeKey, cardMsgId, locked)
     const toastText = action.id === 'thought_level'
       ? `强度已切到 ${EFFORT_LABEL[action.v] || action.v}`
-      : `模型已切到 ${view.model}`
+      : `模型已切到 ${view.model}（${view.effort || '不分档'}）`
     return { toast: { type: 'success', content: toastText }, card: { type: 'raw', data: locked } }
   }
 
@@ -1519,6 +1559,7 @@ async function onCardAction(appId, data) {
     // 先在 3 秒回调窗内原地折叠成「正在切换」，loadSession 放后台在单飞锁内完成后定格结果卡
     setTimeout(async () => {
       try {
+        let prevEffort = null
         const fresh = await sessionFlight.run(routeKey, async () => {
           await ensureAgy()
           // 再次校验防并发切入同一会话
@@ -1527,6 +1568,9 @@ async function onCardAction(appId, data) {
             throw new Error(`该会话已被「${again.botName}」占用`)
           }
           const prevRec = store.get(routeKey)
+          const prevSt = prevRec?.sessionId ? acp.session(prevRec.sessionId) : null
+          const prevModel = currentModelId(prevSt) || prevRec?.model || null
+          prevEffort = (prevSt ? currentEffort(prevSt) : null) || prevRec?.effort || prevRec?.lastEffort || null
           if (prevRec?.sessionId && prevRec.sessionId !== sid && sidToRoute.get(prevRec.sessionId) === routeKey) {
             await acp.closeSession(prevRec.sessionId).catch(() => {})
             sidToRoute.delete(prevRec.sessionId)
@@ -1540,7 +1584,12 @@ async function onCardAction(appId, data) {
           const title = action.title || st?.title || ''
           store.set(routeKey, { sessionId: sid, title })
           await acp.waitForCommands(sid, { timeout: 3000 })
-          await applySessionDefaults(sid)
+          const inheritedModel = prevModel || currentModelId(st)
+          const inheritedEffort = prevEffort || currentEffort(st)
+          const inheritedPrefs = (inheritedModel || inheritedEffort)
+            ? { model: inheritedModel, effort: inheritedEffort }
+            : null
+          await applySessionDefaults(sid, inheritedPrefs)
           const cur = acp.session(sid) || st
           bumpModelEpoch(routeKey)
           saveSessionPrefs(routeKey, cur)
@@ -1548,11 +1597,14 @@ async function onCardAction(appId, data) {
           return cur
         })
         const title = action.title || fresh?.title || ''
-        log('[session] 切到', logTag(routeKey), sid.slice(0, 8))
+        const view = modelView(fresh)
+        const effort = currentEffort(fresh)
+        const effortLine = formatEffortText(fresh, view, effort, prevEffort)
+        log('[session] 切到', logTag(routeKey), sid.slice(0, 8), currentModelId(fresh) || '-', effort || '不分档')
         if (targetMsgId) {
           await bridge.editCard(targetMsgId, lockedCard({
             title: '已切换',
-            body: `已切到会话 ${title ? `「${title}」` : ''}\`${sid.slice(0, 8)}\`（**${modelName(fresh)}**）。`,
+            body: `已切到会话 ${title ? `「${title}」` : ''}\`${sid.slice(0, 8)}\`。当前模型：**${view.model}** · ${effortLine}`,
             template: 'turquoise',
           })).catch(() => {})
         }

@@ -28,6 +28,7 @@ export const MODEL_ALIASES = {
   'gemini-4-hydrogen': 'g4h',
   'gemini-pro-orchestrator-neon': 'orch-n',
   'gemini-pro-orchestrator-carbon': 'orch-c',
+  'gemini-pro-orchestrator': 'orch-c',
   'gemini-pro-orchestrator-argon': 'orch-a',
   'claude-opus-5-5': 'opus',
   'claude-sonnet-5-5': 'sonnet',
@@ -38,10 +39,66 @@ export const MODEL_NAMES = {
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+  'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
   'gemini-pro-orchestrator-carbon': 'Orchestrator (Carbon)',
   'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
   'claude-opus-5-5': 'Claude Opus 5.5',
   'claude-sonnet-5-5': 'Claude Sonnet 5.5',
+}
+
+export const MODEL_GROUPS = [
+  { key: 'gemini', title: 'Gemini', color: 'blue', hint: '' },
+  { key: 'orchestrator', title: 'Orchestrator', color: 'purple', hint: '多智能体编排 · 不分档' },
+  { key: 'claude', title: 'Claude', color: 'orange', hint: '' },
+  { key: 'gpt', title: 'GPT / OpenAI', color: 'green', hint: '' },
+  { key: 'other', title: '其他', color: 'grey', hint: '' },
+]
+
+// 兼容扁平 options 与 ACP 未来可能返回的原生分组 options
+export function flattenModelOptions(options) {
+  const out = []
+  for (const item of options || []) {
+    if (!item) continue
+    if (Array.isArray(item.options)) {
+      for (const sub of item.options) {
+        if (sub?.value) out.push({ ...sub, group: sub.group || item.name || item.group || '' })
+      }
+    } else if (item.value) {
+      out.push(item)
+    }
+  }
+  return out
+}
+
+export function classifyModelGroup(opt) {
+  const id = String(opt?.value || opt || '').toLowerCase()
+  const name = String(opt?.name || '').toLowerCase()
+  if (/orchestrator/.test(id) || /orchestrator/.test(name)) return 'orchestrator'
+  if (/^gemini\b|^gemini-/.test(id) || /\bgemini\b/.test(name)) return 'gemini'
+  if (/^claude\b|^claude-/.test(id) || /\bclaude\b/.test(name)) return 'claude'
+  if (/^(?:gpt|o[1-9](?:-|$)|codex)/.test(id) || /\b(?:gpt|openai|codex)\b/.test(name)) return 'gpt'
+  return 'other'
+}
+
+// 将模型选项按系列分组，空组略过，组内保持 agy 返回顺序
+export function groupModels(options, currentId = null) {
+  const flat = flattenModelOptions(options)
+  const buckets = new Map(MODEL_GROUPS.map((g) => [g.key, []]))
+  for (const item of flat) {
+    const key = classifyModelGroup(item)
+    buckets.get(key).push(item)
+  }
+  const groups = []
+  for (const meta of MODEL_GROUPS) {
+    const items = buckets.get(meta.key)
+    if (!items.length) continue
+    groups.push({
+      ...meta,
+      items,
+      hasCurrent: Boolean(currentId && items.some((x) => x.value === currentId)),
+    })
+  }
+  return groups
 }
 
 const ALIAS_TO_MODEL = Object.fromEntries(
@@ -87,7 +144,7 @@ function modelIds(session) {
 export function modelName(session) {
   const o = opt(session, 'model')
   const cur = o?.currentValue
-  return o?.options?.find((x) => x.value === cur)?.name || cur || '-'
+  return flattenModelOptions(o?.options).find((x) => x.value === cur)?.name || cur || '-'
 }
 
 // 紧凑短别名：优先查表，未知模型取合理短串，避免手机端标题截断
@@ -130,16 +187,34 @@ export function effortAlias(session) {
 export function resolveTargetModel(session, preferredModel) {
   const cur = currentModelId(session)
   if (!preferredModel) return { targetModel: cur, needSet: false, matched: true }
-  const options = opt(session, 'model')?.options || []
+  const options = flattenModelOptions(opt(session, 'model')?.options)
   const valid = options.some((o) => o.value === preferredModel)
   if (!valid) return { targetModel: cur, needSet: false, matched: false }
   return { targetModel: preferredModel, needSet: preferredModel !== cur, matched: true }
 }
 
-// 解析目标模型应使用的思考强度：不分档返回 null；旧模型命中且旧强度合法时沿用，否则用该模型最高档
+// 解析目标模型应使用的思考强度：
+// - 不分档（Orchestrator）返回 null
+// - 有偏好且允许沿用时：命中则直接沿用，不支持则切到 EFFORTS 序中最相近的档位（同距取较低档，不主动升档）
+// - 无偏好时：返回该模型最高档
 export function resolveTargetEffort(session, targetModel, preferredEffort, { usePreferred = true } = {}) {
   const supported = effortsFor(session, targetModel)
   if (!supported.length) return null
-  if (usePreferred && preferredEffort && supported.includes(preferredEffort)) return preferredEffort
+  if (usePreferred && preferredEffort) {
+    if (supported.includes(preferredEffort)) return preferredEffort
+    const targetIdx = EFFORTS.indexOf(preferredEffort)
+    if (targetIdx !== -1) {
+      let best = supported[0]
+      let bestDist = Math.abs(EFFORTS.indexOf(best) - targetIdx)
+      for (let i = 1; i < supported.length; i++) {
+        const dist = Math.abs(EFFORTS.indexOf(supported[i]) - targetIdx)
+        if (dist < bestDist) {
+          best = supported[i]
+          bestDist = dist
+        }
+      }
+      return best
+    }
+  }
   return supported[supported.length - 1]
 }

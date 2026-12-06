@@ -4,12 +4,12 @@
 
 | Command | Action |
 |---|---|
-| `/model` | Open a flat 1-screen Schema 2.0 model picker. Clicking a model switches immediately, auto-sets the model's highest supported thinking effort, and collapses the card. |
-| `/effort` | Switch thinking level. Only shows levels actually supported by the active model (computed from `availableModels` to prevent invalid `xhigh` errors). |
+| `/model` | Open a wide, grouped Schema 2.0 model picker with full-width single-column buttons (shows available `/alias`; auto-collapses non-active groups when >12 models). Clicking a model switches immediately, inherits your previous thinking effort (or picks the nearest supported level, preferring lower on ties), and collapses the card. |
+| `/effort` | Switch thinking level. Only shows levels actually supported by the active model (computed from `availableModels` to prevent invalid `xhigh` errors). Persists `lastEffort` even when temporarily switching through untiered Orchestrator models. |
 | `/<alias> <task>` | **Single-turn override**: temporarily switch to `<alias>` at its top effort for this turn only, then automatically revert to your previous model & effort (unless you manually switched mid-turn). Aliases: `/g4n`, `/g4c`, `/g4h`, `/orch-n`, `/orch-c`, `/orch-a`, `/opus`, `/sonnet`. |
 | `/usage` | Query live subscription quotas via `agy usage --json` (Gemini & Claude/GPT pools, 5-hour + weekly linear progress bars with local reset times) plus current context usage and last-turn tokens. |
-| `/resume` or `/sessions` | Browse local `agy` session history (8 per page, in-place pagination). Labels originating bot and blocks hijacking sessions currently held by another bot. |
-| `/clear` | Close the active session and start fresh while inheriting your current model and effort preference. |
+| `/resume` or `/sessions` | Browse local `agy` session history (8 per page, in-place pagination). Labels originating bot, blocks hijacking sessions held by another bot, and inherits your active model & thinking effort preference onto the loaded session. |
+| `/clear` | Close the active session and start fresh while inheriting your current model and effort preference (with nearest-level matching if needed). |
 | `/status` | Live tile card showing active bot, session ID, model/effort, tier, context %, concurrency, queue depth, idle timer, and host memory/CPU. |
 | `/stop` | Cancel the active turn (`session/cancel`), reject pending approvals/questions, and clear queued messages. |
 | `/rename <title>` | Set a readable title for the current session. |

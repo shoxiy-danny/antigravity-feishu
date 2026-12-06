@@ -62,6 +62,7 @@ export class AcpClient extends EventEmitter {
       embeddedContext: !!caps.promptCapabilities?.embeddedContext,
       tierMeta: !!caps._meta?.antigravity?.tier,
       systemPromptAppend: !!caps._meta?.antigravity?.systemPrompt?.append,
+      autoReview: !!caps._meta?.antigravity?.autoReview,
       version: this.#init?.agentInfo?.version || null,
     }
   }
@@ -198,5 +199,46 @@ export class AcpClient extends EventEmitter {
 
   close() {
     this.#t.close()
+  }
+}
+
+// 1.5.25+ ACP autoReview 元数据提取（兼容挂在 params._meta 或 toolCall._meta）
+export function extractAutoReview(params) {
+  if (!params || typeof params !== 'object') return null
+  const hit =
+    params._meta?.antigravity?.autoReview ??
+    params.toolCall?._meta?.antigravity?.autoReview ??
+    params._meta?.autoReview ??
+    params.toolCall?._meta?.autoReview ??
+    null
+  if (hit == null || hit === false) return null
+  return hit
+}
+
+// 将 autoReview 元数据收敛成审批卡可读短因；字段不固定时退回紧凑 JSON
+export function formatAutoReviewReason(meta) {
+  if (meta == null || meta === false) return ''
+  const clean = (s) => String(s).replace(/[`\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (typeof meta === 'string') return clean(meta).slice(0, 160)
+  if (typeof meta !== 'object') return ''
+  const keys = ['escalationReason', 'reason', 'escalationTrigger', 'trigger', 'rule', 'policy', 'source', 'decision', 'status']
+  const parts = []
+  const seen = new Set()
+  for (const k of keys) {
+    const v = meta[k]
+    if (v == null || v === '' || typeof v === 'boolean') continue
+    const text = clean(typeof v === 'object' ? JSON.stringify(v) : v)
+    if (text && !seen.has(text)) {
+      seen.add(text)
+      parts.push(text)
+    }
+    if (parts.length >= 2) break
+  }
+  if (parts.length) return parts.join(' / ').slice(0, 160)
+  try {
+    const raw = clean(JSON.stringify(meta))
+    return raw === '{}' ? '' : raw.slice(0, 160)
+  } catch {
+    return ''
   }
 }

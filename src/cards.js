@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { cpus, hostname, loadavg } from 'node:os'
-import { EFFORT_LABEL, effortsFor, modelName } from './models.js'
+import { EFFORT_LABEL, MODEL_ALIASES, currentEffort, effortsFor, flattenModelOptions, groupModels, modelName } from './models.js'
 import { fmtPct, fmtReset } from './usage.js'
 
 const MAX_BODY = 12000
@@ -71,14 +71,15 @@ function buttonGrid(buttons, perRow = 2) {
   return rows
 }
 
-function callbackButton({ id, text, type = 'default', value, disabled = false }) {
+function callbackButton({ id, text, type = 'default', value, disabled = false, width }) {
   const btn = {
     tag: 'button',
     element_id: id,
     type,
     disabled,
-    text: { tag: 'plain_text', content: String(text || '').slice(0, 60) },
+    text: { tag: 'plain_text', content: String(text || '').slice(0, 80) },
   }
+  if (width) btn.width = width
   if (!disabled && value) {
     btn.behaviors = [{ type: 'callback', value }]
   }
@@ -209,11 +210,15 @@ export function noticeCard({ title, body, template = 'grey', fields = [] }) {
 }
 
 // 高危审批卡（2.0 橙头卡）
-export function approvalCard({ title, command, cwd, requestId, toolName, reason }) {
+export function approvalCard({ title, command, cwd, requestId, toolName, reason, autoReviewReason }) {
   const req = String(requestId || '')
   const metaParts = [`<font color='red'>**危险操作，默认拒绝**</font>`]
   if (toolName) metaParts.push(`<font color='grey'>工具：\`${toolName}\`</font>`)
   if (reason) metaParts.push(`<font color='grey'>触发：\`${reason}\`</font>`)
+  if (autoReviewReason) {
+    const safeAuto = String(autoReviewReason).replace(/[`\r\n]+/g, ' ').trim()
+    if (safeAuto) metaParts.push(`<font color='grey'>AGY 升级：\`${truncate(safeAuto, 160)}\`</font>`)
+  }
 
   const elements = [
     md(metaParts.join('　')),
@@ -258,34 +263,98 @@ function optOf(session, id) {
   return session?.configOptions?.find((c) => c.id === id)
 }
 
-// 模型选择卡（2.0 蓝头 + 两列平铺 + 保持当前）
+const MODEL_COLLAPSE_THRESHOLD = 12
+
+function modelGroupHeading(g) {
+  const title = g.color && g.color !== 'grey'
+    ? `<font color='${g.color}'>**${g.title}**</font>`
+    : `**${g.title}**`
+  const meta = [`${g.items.length} 个`, g.hint].filter(Boolean).join(' · ')
+  return `${title}　<font color='grey'>${meta}</font>`
+}
+
+function modelOptionButton(o, idx, current) {
+  const isCur = o.value === current
+  const alias = MODEL_ALIASES[o.value]
+  const base = o.name || o.value
+  const label = `${isCur ? '* ' : ''}${base}${alias ? ` · /${alias}` : ''}`
+  return callbackButton({
+    id: `mdl_${idx}_${safeId(o.value || idx)}`.slice(0, 20),
+    text: label,
+    type: isCur ? 'primary_filled' : 'default',
+    width: 'fill',
+    value: { act: 'cfg', id: 'model', v: o.value },
+  })
+}
+
+// 模型选择卡（2.0 宽版蓝头 + 按系列分组 + 单列全宽按钮防截断；模型超过 12 个时非当前组自动折叠）
 export function configCard({ session }) {
   const model = optOf(session, 'model')
   const current = model?.currentValue
-  const buttons = (model?.options || []).map((o, i) => callbackButton({
-    id: eid('mdl', o.value || i, i),
-    text: `${o.value === current ? '* ' : ''}${o.name || o.value}`,
-    type: o.value === current ? 'primary' : 'default',
-    value: { act: 'cfg', id: 'model', v: o.value },
-  }))
+  const curEffort = currentEffort(session)
+  const groups = groupModels(model?.options || [], current)
+  const total = groups.reduce((n, g) => n + g.items.length, 0)
+  const useCollapsible = groups.length > 1 && total > MODEL_COLLAPSE_THRESHOLD
+  const hasAnyCurrent = groups.some((g) => g.hasCurrent)
 
+  const effortSuffix = curEffort ? ` · 强度 \`${EFFORT_LABEL[curEffort] || curEffort}\`` : ''
   const elements = [
-    md(`当前 **${modelName(session)}**。点一个切换，本会话记住。`),
-    { tag: 'hr' },
-    ...buttonGrid(buttons, 2),
+    md(`当前 **${modelName(session)}**${effortSuffix}。点一个切换，本会话记住。`),
+  ]
+
+  let seq = 0
+  if (groups.length) {
+    groups.forEach((g, gi) => {
+      const buttons = g.items.map((o) => modelOptionButton(o, seq++, current))
+      if (useCollapsible) {
+        elements.push({
+          tag: 'collapsible_panel',
+          element_id: eid('mg', g.key, gi),
+          expanded: g.hasCurrent || (!hasAnyCurrent && gi === 0),
+          background_color: 'grey-50',
+          border: { color: 'grey', corner_radius: '5px' },
+          vertical_spacing: '6px',
+          padding: '8px 10px',
+          header: {
+            title: { tag: 'markdown', content: modelGroupHeading(g) },
+            vertical_align: 'center',
+            icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+            icon_position: 'right',
+            icon_expanded_angle: -180,
+          },
+          elements: buttons,
+        })
+      } else {
+        elements.push(
+          { tag: 'hr' },
+          md(modelGroupHeading(g)),
+          ...buttons,
+        )
+      }
+    })
+  } else {
+    elements.push({ tag: 'hr' }, md('_当前没有可切换的模型_'))
+  }
+
+  elements.push(
     { tag: 'hr' },
     callbackButton({
       id: eid('mstay', current || '0'),
       text: '都不选，保持当前',
       type: 'default',
+      width: 'fill',
       value: { act: 'cfg_stay', id: 'model' },
     }),
-    md(`<font color='grey'>换模型会自动切到该模型支持的最高思考档位。</font>`),
-  ]
+    md(`<font color='grey'>换模型会尽量沿用当前思考强度（不支持时自动切到最相近档位）；带别名可直接单轮临时调用（如 /opus）。</font>`),
+  )
 
   return card2({
     title: '切换模型',
     template: 'blue',
+    tags: total
+      ? [{ tag: 'text_tag', text: { tag: 'plain_text', content: `${total} 个模型` }, color: 'neutral' }]
+      : [],
+    widthMode: 'fill',
     elements,
   })
 }
@@ -294,7 +363,7 @@ export function configCard({ session }) {
 export function effortCard({ session, currentId }) {
   const available = effortsFor(session, currentId)
   const cur = optOf(session, 'thought_level')?.currentValue
-  const label = (optOf(session, 'model')?.options || []).find((o) => o.value === currentId)?.name || modelName(session)
+  const label = flattenModelOptions(optOf(session, 'model')?.options).find((o) => o.value === currentId)?.name || modelName(session)
 
   const elements = [
     md(`模型 **${label}**　当前强度 \`${cur || '-'}\``),
@@ -319,7 +388,7 @@ export function effortCard({ session, currentId }) {
         type: 'default',
         value: { act: 'cfg_stay', id: 'thought_level' },
       }),
-      md(`<font color='grey'>只影响当前会话；换模型会自动切到该模型的最高档。</font>`),
+      md(`<font color='grey'>只影响当前会话；换模型或 /clear、/resume 会尽量沿用当前思考强度。</font>`),
     )
   } else {
     elements.push(md('_这个模型不分思考强度_'))

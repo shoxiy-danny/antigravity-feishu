@@ -49,12 +49,12 @@
 | 维度 | 常见反代 / 通用 IM 桥 | `antigravity-feishu` |
 |---|---|---|
 | **协议与账号合规** | 抽取 OAuth Token 转发或改造运行时，存在封号风险 | **官方 `agy acp --stdio` 第三方 UI 包装**，不碰令牌、不做模型代理，落在 2026-12-01 条款明确许可内 |
-| **高危命令风控** | `--dangerously-skip-permissions` 全自动放行，无护栏 | **递归拆引号的 `guard.js` 守卫** + 飞书橙头审批卡（打字不算批准）+ 10 分钟超时自动拒绝 |
+| **高危命令风控** | `--dangerously-skip-permissions` 全自动放行，无护栏 | **递归拆引号的 `guard.js` 守卫** + 飞书橙头审批卡（透出 ACP `autoReview` 升级原因，打字不算批准）+ 10 分钟超时自动拒绝 |
 | **进度与正文体验** | 纯文字刷屏、过程与结果混在一起，或工具状态重复刷行 | **Schema 2.0 折叠进度卡与正文彻底分离**，修复 ACP 同 `toolCallId` 四连推与非零退出码不标红硬坑 |
 | **订阅配额感知** | 盲用，撞 429 才知道没额度 | **绿头 Done 卡 0ms 直出 `5h / 周` 剩余比例** + 后台静默回填 + 低额跨池提醒 + `/usage` 进度条面板 |
 | **跑中补充需求** | 只能干等当前轮结束，或 `/stop` 强杀重来 | **ACP 原生跑中插话（Steering）**：不打断在途工具，旧进度卡定格迁出，新步骤接在插话下方 |
 | **交互提问体验** | 另造重复 MCP 提问工具，或卡片截断选项、选完消失 | **原生接住 ACP `elicitation/create`**，背景正文自动内嵌、左右分栏不截断、多选原生表单、收卡完整留痕 |
-| **模型与强度切换** | 手打长模型 ID，设错强度档位直接报错 | `/model` 一屏直切 + **按模型真实能力自动顶到最高思考档** + `/opus <任务>` **单轮临切自动回切** |
+| **模型与强度切换** | 手打长模型 ID，设错强度档位直接报错 | `/model` 宽版分组单列全宽直切（超 12 个自动折叠）+ **切模型/会话统一继承思考强度并自动匹配最相近档位** + `/opus <任务>` **单轮临切自动回切** |
 | **出站发文件与提醒** | 在回复正文里夹正则魔法标签，易污染输出 | **内置回环 HTTP MCP**（随机端口 + Bearer 令牌）原生暴露 `send_file` / `rename_session` / `buzz_user` |
 | **多身份并行** | 一个进程只能绑 1 个 Bot | **单进程 + 单 `agy` 托管 1–4 个独立飞书 Bot**（3 并发实测 ~267MB），`appId::chatId` 全隔离防抢占 |
 | **部署与依赖体积** | TypeScript 编译链 + 多层网关 / 容器依赖 | **纯 Node ESM 零编译，仅 1 个运行时依赖**，一台普通 VPS 5 分钟跑起 7×24 私人 Agent（附 Linux systemd / macOS launchd 一键安装） |
@@ -102,9 +102,10 @@
 ```
 桥会自动在本轮切到 `Claude Opus 5.5` 最高思考档执行（支持附带图片/文件），跑完立刻恢复回你原来的模型与思考强度；如果你在中途手动点 `/model` 切过模型，则尊重你的新选择不会回盖。支持 `/g4n` `/g4c` `/g4h` `/orch-n` `/orch-c` `/orch-a` `/opus` `/sonnet`。
 
-#### 6. 一屏直切 `/model` + 按模型算真实档位 `/effort`
-- 发 `/model` 一屏平铺全部模型按钮，点一下直接切换并自动顶到该模型支持的最强思考档，选完通过回调返回值**原地折叠成单行结论卡**，绝不在聊天窗堆一排废卡。
+#### 6. 宽版分组 `/model` + 智能继承与近档匹配 `/effort`
+- 发 `/model` 弹出宽版按系列分组卡片（Gemini / Orchestrator / Claude / GPT / 其他，兼容 ACP 原生分组 options），单列全宽按钮完整展示模型名与可用 `/alias` 不截断；模型 ≤12 直接展开一键切，>12 自动转为折叠面板仅展开当前组，选完通过回调返回值**原地折叠成结论卡**，绝不在聊天窗堆一排废卡。
 - 解决 ACP 协议隐藏坑：`thought_level` 的 4 个选项虽是全局列表，但 Carbon / Claude 封顶 `high`（设 `xhigh` 直接报错），Orchestrator 完全不分档。桥按 `models.availableModels` 精确后缀反推当前模型真实可选档位，`/effort` 只展示真正能用的按钮。
+- `/model`、`/clear`、`/resume` 与重启/空闲恢复均会统一沿用切换前的模型与思考强度（切经不分档 Orchestrator 也会记住 `lastEffort`），目标模型不支持原档位时自动切到最相近的合法档位（同距取较低档，不意外升档）并在结果卡写明原因。
 
 #### 7. ACP 原生 2.0 交互提问卡（`elicitation/create`）
 不另造重复 MCP 提问工具，直接在 ACP `initialize` 声明 `elicitation: { form: {} }` 接住 `agy` 内置 `ask_question`：
@@ -117,7 +118,7 @@
 - 放行正常读写、单测、`rm -rf node_modules/dist/.cache` 等一次性构建产物，不打扰节奏。
 - 精准拦截未点名或大范围 `rm`、删家目录受保护资产（`~/Projects`、`~/.ssh`、`~/.gemini`、`.git`）、`find -delete`、`git reset --hard` / `push --force` / `clean -fd`、磁盘擦除与 `DROP DATABASE`。
 - **防嵌套绕过**：对 `bash -c 'rm -rf ~'`、`sh -c "..."` 等 shell 载荷递归跑完整规则，引号里藏高危命令一样精准抓出；同时识别有界 `xargs rm` 避免误报。
-- 命中后弹出橙头审批卡（打字回复「同意」不会放行，必须点按钮），支持 2 分钟等待加急与 10 分钟超时自动拒绝并同步标红进度行。
+- 命中后弹出橙头审批卡（打字回复「同意」不会放行，必须点按钮），若 `agy` 1.5.25+ 在请求中附带 ACP `autoReview` 元数据还会记录日志并在卡头透出「AGY 升级」原因，支持 2 分钟等待加急与 10 分钟超时自动拒绝并同步标红进度行。
 
 ---
 
@@ -208,7 +209,7 @@ npm run install:service
 
 | 命令 | 说明 |
 |---|---|
-| `/model` | 一屏直选切换模型，自动设该模型真实最高思考强度并折叠收卡 |
+| `/model` | 宽版按系列分组单列全宽切模型（>12 自动折叠），沿用原思考强度并自动匹配最相近档位 |
 | `/effort` | 切换思考强度（只列当前模型真实支持的档位） |
 | `/<别名> <任务>` | 单轮临时切强模型最高档执行，跑完自动切回原模型（如 `/opus 审方案`） |
 | `/usage` | 查看 Gemini 与 Claude/GPT 双池 5h/周配额进度条 + 上下文占用 |
@@ -258,9 +259,9 @@ Always-on self-hosted **Personal Agents** that live directly inside your chat ap
 3. **Zero-Latency Dual-Pool Quota HUD (`Done` Card + `/usage`)** — Pre-warms `agy usage --json` cache on boot so every final green `Done` card stamps `5h-XX% wk-YY%` in **0ms**, automatically matching the active model's pool (**Gemini** vs **Claude/GPT**), silently refreshing in the background and warning when a pool runs low.
 4. **Native Mid-Turn Steering (ACP Interruption)** — Send follow-up text, quoted replies, or multi-image bursts (1.5s aggregation) while `agy` is mid-turn; steers the active turn directly without killing in-flight tools and migrates the previous progress card cleanly.
 5. **Single-Turn Model Override (`/<alias> <task>`)** — Keep Gemini 4 Neon as your daily driver, then type `/opus review this lock implementation` to temporarily boost to Claude Opus 5.5 at its highest effort for one turn and automatically revert afterward.
-6. **One-Tap `/model` + Model-Aware `/effort`** — Flat 1-screen model picker that collapses in place upon selection and dynamically computes valid thinking levels from `models.availableModels` (preventing invalid `xhigh` errors on Carbon/Claude or untiered Orchestrator models).
+6. **Grouped Wide `/model` + Smart Effort Inheritance** — Full-width grouped model picker (Gemini / Orchestrator / Claude / GPT, auto-collapsing non-active groups above 12 models, showing `/alias` inline) that collapses in place upon selection. Computes valid thinking levels per model from `models.availableModels` and inherits your preferred model & effort across `/model`, `/clear`, `/resume`, and restarts—automatically picking the nearest supported level when switching across models with different effort caps.
 7. **Native ACP Interactive Ask Cards (`elicitation/create`)** — Handles `agy`'s built-in `ask_question` with wide Schema 2.0 cards: embeds preceding context cleanly at the top, full non-truncated option descriptions with right-aligned buttons, native multi-select checkboxes, custom form or direct-chat answers, and locked result cards preserving all original choices for review.
-8. **Quote-Recursive High-Risk Approval Guard (`guard.js`)** — Allows routine reads/edits and disposable build artifacts while pausing dangerous `rm`, `find -delete`, destructive `git`, disk wipes, and DB drops on an orange approval card (typing "yes" does not approve). Recursively inspects nested shell payloads such as `bash -c 'rm -rf ~'` to stop quote-bypass tricks, with 2-minute buzz alerts and 10-minute auto-reject.
+8. **Quote-Recursive High-Risk Approval Guard (`guard.js`)** — Allows routine reads/edits and disposable build artifacts while pausing dangerous `rm`, `find -delete`, destructive `git`, disk wipes, and DB drops on an orange approval card (typing "yes" does not approve). Recursively inspects nested shell payloads such as `bash -c 'rm -rf ~'` to stop quote-bypass tricks, logs ACP `autoReview` escalation metadata and surfaces escalation reasons directly on the approval card, with 2-minute buzz alerts and 10-minute auto-reject.
 9. **Multi-Bot Single Process** — Host 1–4 independent Feishu/Lark apps on one bridge + one `agy acp` process (~267MB RSS at 3 concurrent turns), isolated per `appId::chatId` with paginated `/resume` and cross-bot hijack protection.
 10. **Built-in Loopback Outbound MCP** — Zero public exposure: spawns a localhost random-port Streamable HTTP MCP server protected by a per-boot random Bearer token, injecting `send_file` (images ≤10MB, files ≤25MB, `ffmpeg` opus voice notes), `rename_session`, and `buzz_user` directly into `agy`.
 11. **Full Inbound Media & Reply Context** — Feeds images (including inline rich-text `post` images) directly into ACP native vision, inlines text files ≤512KB, resolves Feishu quoted messages into prompt context, and supports optional local or remote HTTP MCP voice transcription (`TRANSCRIBE_MCP_URL`).
