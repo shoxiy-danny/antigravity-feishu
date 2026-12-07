@@ -5,6 +5,189 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
+const TERMINAL_TOOL_STATUS = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error'])
+
+export function parseFeishuToolName(rawName) {
+  const s = String(rawName || '').trim()
+  const m = s.match(/^(?:mcp_feishu_(?:[0-9a-f]{6,8}_)?)?(send_file|rename_session|buzz_user)$/i)
+  return m ? m[1].toLowerCase() : ''
+}
+
+function parseArgsObject(rawArgs) {
+  if (rawArgs && typeof rawArgs === 'object') return rawArgs
+  if (typeof rawArgs === 'string') {
+    try {
+      const parsed = JSON.parse(rawArgs)
+      if (parsed && typeof parsed === 'object') return parsed
+    } catch {}
+  }
+  return {}
+}
+
+function normalizeArgKey(toolName, rawArgs) {
+  const args = parseArgsObject(rawArgs)
+  if (toolName === 'send_file') return String(args.file_path || '').trim()
+  if (toolName === 'rename_session') return String(args.title || '').trim()
+  if (toolName === 'buzz_user') return String(args.text || '').trim()
+  return ''
+}
+
+// 统一单 feishu MCP 出口下的调用方归属匹配器：
+// 记录 ACP 按 sessionId 上报的 tool_call / request_permission，供 tools/call 到达时精准还原 (appId, chatId)，
+// 避免 agy acp 合并多会话同名 MCP 后产生 feishu_xxxxxxxx 重复工具导致模型发串 bot。
+export class OutboundRouteMatcher {
+  #ttlMs
+  #queue = []
+  #consumedIds = new Map()
+  #waiters = new Set()
+
+  constructor({ ttlMs = 120_000 } = {}) {
+    this.#ttlMs = Math.max(1000, Number(ttlMs) || 120_000)
+  }
+
+  #prune(now = Date.now()) {
+    if (this.#queue.length) {
+      this.#queue = this.#queue.filter((e) => now - e.ts <= this.#ttlMs)
+    }
+    for (const [id, ts] of this.#consumedIds) {
+      if (now - ts > this.#ttlMs) this.#consumedIds.delete(id)
+    }
+  }
+
+  #notifyWaiters() {
+    if (!this.#waiters.size) return
+    const list = [...this.#waiters]
+    this.#waiters.clear()
+    for (const wake of list) wake()
+  }
+
+  recordToolCall({ routeKey = '', appId = '', chatId = '', toolCallId = '', rawName = '', args = {}, status = '' } = {}) {
+    if (!chatId) return false
+    const st = String(status || '').trim().toLowerCase()
+    const callId = String(toolCallId || '').trim()
+    if (TERMINAL_TOOL_STATUS.has(st)) {
+      if (callId) {
+        this.#queue = this.#queue.filter((e) => e.toolCallId !== callId)
+        this.#consumedIds.set(callId, Date.now())
+      }
+      return false
+    }
+
+    let toolName = parseFeishuToolName(rawName)
+    let effArgs = parseArgsObject(args)
+    if (!toolName && String(rawName || '').trim() === 'call_mcp_tool') {
+      const srv = String(effArgs.ServerName || effArgs.serverName || '').trim()
+      if (/^feishu(?:_[0-9a-f]{6,8})?$/i.test(srv)) {
+        toolName = parseFeishuToolName(effArgs.ToolName || effArgs.toolName || '')
+        effArgs = parseArgsObject(effArgs.Arguments || effArgs.arguments || {})
+      }
+    }
+    if (!toolName) return false
+
+    const now = Date.now()
+    this.#prune(now)
+    if (callId && this.#consumedIds.has(callId)) return false
+
+    const argKey = normalizeArgKey(toolName, effArgs)
+    if (callId) {
+      const existing = this.#queue.find((e) => e.toolCallId === callId)
+      if (existing) {
+        if (!existing.argKey && argKey) existing.argKey = argKey
+        existing.ts = now
+        this.#notifyWaiters()
+        return true
+      }
+    }
+
+    this.#queue.push({
+      routeKey: String(routeKey || ''),
+      appId: String(appId || ''),
+      chatId: String(chatId || ''),
+      toolCallId: callId,
+      toolName,
+      argKey,
+      ts: now,
+    })
+    this.#notifyWaiters()
+    return true
+  }
+
+  #takeAt(idx, matchedBy) {
+    const [hit] = this.#queue.splice(idx, 1)
+    if (hit.toolCallId) this.#consumedIds.set(hit.toolCallId, Date.now())
+    return {
+      routeKey: hit.routeKey,
+      appId: hit.appId,
+      chatId: hit.chatId,
+      matchedBy,
+    }
+  }
+
+  resolve({ toolName, args = {}, activeRoutes = [] } = {}) {
+    const normTool = parseFeishuToolName(toolName)
+    if (!normTool) return null
+    this.#prune()
+    const key = normalizeArgKey(normTool, args)
+
+    // 1. 精确匹配 (toolName + argKey)，FIFO 消费
+    if (key || normTool === 'buzz_user') {
+      const exactIdx = this.#queue.findIndex((e) => e.toolName === normTool && e.argKey === key)
+      if (exactIdx !== -1) return this.#takeAt(exactIdx, 'exact')
+    }
+
+    // 2. 该工具当前所有待匹配记录均来自同一会话（兼容 tool_call 尚未带 rawInput 或 ~ 路径差异）
+    const sameToolIndices = []
+    const routeSet = new Set()
+    for (let i = 0; i < this.#queue.length; i += 1) {
+      if (this.#queue[i].toolName === normTool) {
+        sameToolIndices.push(i)
+        routeSet.add(`${this.#queue[i].appId}::${this.#queue[i].chatId}`)
+      }
+    }
+    if (sameToolIndices.length && routeSet.size === 1) {
+      return this.#takeAt(sameToolIndices[0], 'tool')
+    }
+
+    // 3. 当前整桥只有一个活跃轮次时直接归属该会话
+    const actives = Array.isArray(activeRoutes) ? activeRoutes.filter((r) => r?.chatId) : []
+    if (actives.length === 1) {
+      return {
+        routeKey: String(actives[0].routeKey || ''),
+        appId: String(actives[0].appId || ''),
+        chatId: String(actives[0].chatId || ''),
+        matchedBy: 'sole_active',
+      }
+    }
+
+    return null
+  }
+
+  async resolveAsync({ toolName, args = {}, getActiveRoutes = () => [], waitMs = 180 } = {}) {
+    const readActives = () => (typeof getActiveRoutes === 'function' ? getActiveRoutes() : [])
+    const first = this.resolve({ toolName, args, activeRoutes: readActives() })
+    if (first) return first
+
+    const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
+    while (Date.now() < deadline) {
+      const remain = deadline - Date.now()
+      if (remain <= 0) break
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.#waiters.delete(wake)
+          resolve()
+        }, remain)
+        const wake = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        this.#waiters.add(wake)
+      })
+      const hit = this.resolve({ toolName, args, activeRoutes: readActives() })
+      if (hit) return hit
+    }
+    return null
+  }
+}
 
 const SEND_FILE_TOOL = {
   name: 'send_file',
@@ -113,16 +296,18 @@ export class OutboundMcpServer {
   #sendFile
   #renameSession
   #buzzUser
+  #resolveRoute
   #log
   #token
   #server = null
   #port = 0
 
-  constructor({ sendFile, renameSession = null, buzzUser = null, log = () => {} } = {}) {
+  constructor({ sendFile, renameSession = null, buzzUser = null, resolveRoute = null, log = () => {} } = {}) {
     if (typeof sendFile !== 'function') throw new Error('OutboundMcpServer 缺少 sendFile 回调')
     this.#sendFile = sendFile
     this.#renameSession = typeof renameSession === 'function' ? renameSession : null
     this.#buzzUser = typeof buzzUser === 'function' ? buzzUser : null
+    this.#resolveRoute = typeof resolveRoute === 'function' ? resolveRoute : null
     this.#log = log
     this.#token = randomBytes(32).toString('hex')
   }
@@ -160,7 +345,18 @@ export class OutboundMcpServer {
     return { port: this.#port }
   }
 
-  // 为单个飞书会话生成 MCP 配置：URL 同时绑定 appId（如有）与 chatId，防止多 bot/多会话发串。
+  // 全局统一 feishu MCP 配置（所有会话共用同一 URL，避免 agy acp 合并同名不同 URL 产生 feishu_xxxxxxxx 重复工具）。
+  mcpServer() {
+    if (!this.#port) throw new Error('OutboundMcpServer 尚未启动')
+    return {
+      name: 'feishu',
+      type: 'http',
+      url: `http://127.0.0.1:${this.#port}/mcp`,
+      headers: { Authorization: `Bearer ${this.#token}` },
+    }
+  }
+
+  // 为单个飞书会话生成显式绑定 URL 的 MCP 配置（保留给单测或显式路由场景）。
   mcpServerFor(chatOrTarget, appIdArg = '') {
     if (!this.#port) throw new Error('OutboundMcpServer 尚未启动')
     const target = typeof chatOrTarget === 'object' && chatOrTarget !== null
@@ -322,19 +518,39 @@ export class OutboundMcpServer {
         },
       })
 
-      if (!chatId) return errResult('缺少目标飞书会话 chatId')
+      let effAppId = appId
+      let effChatId = chatId
+      if (this.#resolveRoute) {
+        try {
+          const resolved = await this.#resolveRoute({
+            toolName,
+            args,
+            ctx: { appId: effAppId, chatId: effChatId },
+          })
+          if (resolved?.chatId) {
+            effChatId = String(resolved.chatId)
+            effAppId = String(resolved.appId || effAppId || '')
+          }
+        } catch (err) {
+          this.#log('[outbound] 路由解析异常', toolName, err?.message || err)
+        }
+      }
+      const effCtx = { appId: effAppId, chatId: effChatId }
+      const effTag = effAppId ? `${effAppId}::${effChatId}` : effChatId
+
+      if (!effChatId) return errResult('无法确定目标飞书会话，请稍后重试')
 
       if (toolName === 'send_file') {
         try {
-          const result = await this.#sendFile(chatId, args.file_path, {
+          const result = await this.#sendFile(effChatId, args.file_path, {
             voice: Boolean(args.voice),
             text: String(args.text || ''),
-          }, ctx)
-          this.#log('[outbound]', tag, result)
+          }, effCtx)
+          this.#log('[outbound]', effTag, result)
           return okResult(result || '已发送')
         } catch (err) {
           const message = err?.message || String(err)
-          this.#log('[outbound] 发送失败', tag, args.file_path || '', message)
+          this.#log('[outbound] 发送失败', effTag, args.file_path || '', message)
           return errResult(`发送失败：${message}`)
         }
       }
@@ -343,12 +559,12 @@ export class OutboundMcpServer {
         const title = String(args.title || '').trim()
         if (!title) return errResult('会话标题不能为空')
         try {
-          const result = await this.#renameSession(chatId, title, ctx)
-          this.#log('[outbound] rename_session', tag, title)
+          const result = await this.#renameSession(effChatId, title, effCtx)
+          this.#log('[outbound] rename_session', effTag, title)
           return okResult(result || `会话标题已改为「${title}」`)
         } catch (err) {
           const message = err?.message || String(err)
-          this.#log('[outbound] rename_session 失败', tag, message)
+          this.#log('[outbound] rename_session 失败', effTag, message)
           return errResult(`改名失败：${message}`)
         }
       }
@@ -356,12 +572,12 @@ export class OutboundMcpServer {
       if (toolName === 'buzz_user' && this.#buzzUser) {
         const text = String(args.text || '').trim() || '任务做完了'
         try {
-          const result = await this.#buzzUser(chatId, text, ctx)
-          this.#log('[outbound] buzz_user', tag, text)
+          const result = await this.#buzzUser(effChatId, text, effCtx)
+          this.#log('[outbound] buzz_user', effTag, text)
           return okResult(result || `已加急提醒：${text}`)
         } catch (err) {
           const message = err?.message || String(err)
-          this.#log('[outbound] buzz_user 失败', tag, message)
+          this.#log('[outbound] buzz_user 失败', effTag, message)
           return errResult(`加急提醒失败：${message}`)
         }
       }

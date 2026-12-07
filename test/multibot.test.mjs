@@ -10,7 +10,7 @@ import {
   makeRouteKey,
   parseRouteKey,
 } from '../src/session.js'
-import { OutboundMcpServer } from '../src/outbound-mcp.js'
+import { OutboundMcpServer, OutboundRouteMatcher } from '../src/outbound-mcp.js'
 import { createProgressTracker } from '../src/progress.js'
 import { LarkBridge, progressCard } from '../src/lark.js'
 import { sessionsCard, statusCard } from '../src/cards.js'
@@ -302,4 +302,89 @@ test('LarkBridge.fetchBotInfo 缓存 botName，sessionsCard 与 statusCard 正�
   assert.match(stCard.header.subtitle.content, /^BotB · /)
   const footer = stCard.body.elements.at(-1).content
   assert.match(footer, /Bots 3/)
+})
+
+test('OutboundRouteMatcher + 单一 feishu MCP URL：多 bot 并发调用精准归属、不串台、防重复 tool_call 与晚到唤醒', async () => {
+  const matcher = new OutboundRouteMatcher()
+  const events = []
+  let activeRoutes = []
+
+  const mcp = new OutboundMcpServer({
+    resolveRoute: ({ toolName, args }) => matcher.resolveAsync({
+      toolName,
+      args,
+      getActiveRoutes: () => activeRoutes,
+      waitMs: 120,
+    }),
+    sendFile: async (chatId, filePath, opts, ctx) => {
+      events.push({ fn: 'send_file', appId: ctx.appId, chatId, filePath })
+      return 'ok'
+    },
+    renameSession: async (chatId, title, ctx) => {
+      events.push({ fn: 'rename_session', appId: ctx.appId, chatId, title })
+      return 'ok'
+    },
+    buzzUser: async (chatId, text, ctx) => {
+      events.push({ fn: 'buzz_user', appId: ctx.appId, chatId, text })
+      return 'ok'
+    },
+  })
+  await mcp.start()
+
+  try {
+    const shared = mcp.mcpServer()
+    assert.equal(shared.name, 'feishu')
+    assert.match(shared.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+
+    const rpcCall = async (name, args) => {
+      const r = await fetch(shared.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...shared.headers },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      return r.json()
+    }
+
+    activeRoutes = [
+      { routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA' },
+      { routeKey: 'cli_botB::oc_chatB', appId: 'cli_botB', chatId: 'oc_chatB' },
+    ]
+    matcher.recordToolCall({ routeKey: 'cli_botB::oc_chatB', appId: 'cli_botB', chatId: 'oc_chatB', toolCallId: 'tc_b_1', rawName: 'mcp_feishu_send_file', args: { file_path: '/tmp/b.pdf' } })
+    matcher.recordToolCall({ routeKey: 'cli_botB::oc_chatB', appId: 'cli_botB', chatId: 'oc_chatB', toolCallId: 'tc_b_1', rawName: 'mcp_feishu_send_file', args: { file_path: '/tmp/b.pdf' }, status: 'in_progress' })
+    matcher.recordToolCall({ routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA', toolCallId: 'tc_a_1', rawName: 'mcp_feishu_send_file', args: { file_path: '/tmp/a.png' } })
+
+    const rA = await rpcCall('send_file', { file_path: '/tmp/a.png' })
+    const rB = await rpcCall('send_file', { file_path: '/tmp/b.pdf' })
+    assert.equal(rA.result.isError, false)
+    assert.equal(rB.result.isError, false)
+
+    matcher.recordToolCall({ routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA', toolCallId: 'tc_a_1', rawName: 'mcp_feishu_send_file', args: { file_path: '/tmp/a.png' }, status: 'completed' })
+
+    setTimeout(() => {
+      matcher.recordToolCall({ routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA', toolCallId: 'tc_a_2', rawName: 'mcp_feishu_rename_session', args: { title: 'Demo Task' } })
+    }, 25)
+    const rRename = await rpcCall('rename_session', { title: 'Demo Task' })
+    assert.equal(rRename.result.isError, false)
+
+    activeRoutes = [{ routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA' }]
+    const rBuzz = await rpcCall('buzz_user', { text: 'Done' })
+    assert.equal(rBuzz.result.isError, false)
+
+    activeRoutes = [
+      { routeKey: 'cli_botA::oc_chatA', appId: 'cli_botA', chatId: 'oc_chatA' },
+      { routeKey: 'cli_botB::oc_chatB', appId: 'cli_botB', chatId: 'oc_chatB' },
+    ]
+    const rAmbiguous = await rpcCall('send_file', { file_path: '/tmp/unknown.png' })
+    assert.equal(rAmbiguous.result.isError, true)
+    assert.match(rAmbiguous.result.content[0].text, /无法确定目标飞书会话/)
+
+    assert.deepEqual(events, [
+      { fn: 'send_file', appId: 'cli_botA', chatId: 'oc_chatA', filePath: '/tmp/a.png' },
+      { fn: 'send_file', appId: 'cli_botB', chatId: 'oc_chatB', filePath: '/tmp/b.pdf' },
+      { fn: 'rename_session', appId: 'cli_botA', chatId: 'oc_chatA', title: 'Demo Task' },
+      { fn: 'buzz_user', appId: 'cli_botA', chatId: 'oc_chatA', text: 'Done' },
+    ])
+  } finally {
+    await mcp.close()
+  }
 })

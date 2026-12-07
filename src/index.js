@@ -45,7 +45,7 @@ import { classifyDanger } from './guard.js'
 import { SingleInstance, reapOrphanAgyChildren } from './lock.js'
 import { TranscribeMcpClient } from './transcribe.js'
 import { imageBlock, inboxPath, isTextFile } from './inbound.js'
-import { OutboundMcpServer } from './outbound-mcp.js'
+import { OutboundMcpServer, OutboundRouteMatcher } from './outbound-mcp.js'
 import { createProgressTracker } from './progress.js'
 import { createAskManager } from './ask.js'
 import { takeContinueFile } from './continue-file.js'
@@ -153,7 +153,24 @@ function resolveMcpRoute(chatId, ctx) {
   return { routeKey: makeRouteKey(appId, chatId), appId, chatId, bot, lark: bot.lark }
 }
 
+const outboundRouter = new OutboundRouteMatcher()
+
+function activeOutboundRoutes() {
+  const list = []
+  for (const [rk, ts] of active) {
+    if (!ts?.busy) continue
+    const { appId, chatId } = parseRouteKey(rk, primaryAppId)
+    if (chatId) list.push({ routeKey: rk, appId, chatId })
+  }
+  return list
+}
+
 const outboundMcp = new OutboundMcpServer({
+  resolveRoute: ({ toolName, args }) => outboundRouter.resolveAsync({
+    toolName,
+    args,
+    getActiveRoutes: activeOutboundRoutes,
+  }),
   sendFile: (chatId, filePath, opts, ctx) => {
     const r = resolveMcpRoute(chatId, ctx)
     return r.lark.sendFile(r.chatId, filePath, opts)
@@ -180,8 +197,10 @@ const baseMcpServers = cfg.enableMcp ? [...(cfg.extraMcpServers || [])] : []
 
 function mcpServersFor(routeKey) {
   const list = [...baseMcpServers]
-  const { appId, chatId } = parseRouteKey(routeKey, primaryAppId)
-  if (outboundMcp.port && chatId) list.push(outboundMcp.mcpServerFor({ appId, chatId }))
+  const { chatId } = parseRouteKey(routeKey, primaryAppId)
+  // 全局共用同一个 feishu MCP URL，路由由 outboundRouter 按 ACP sessionId 精确归属，
+  // 防止 agy acp 合并多会话同名不同 URL 产生 feishu_xxxxxxxx 重复工具导致发串 bot。
+  if (outboundMcp.port && chatId) list.push(outboundMcp.mcpServer())
   return list
 }
 
@@ -266,8 +285,27 @@ acp.on('update', ({ sessionId, update }) => {
   } else if (kind === 'agent_message_chunk') {
     progress.onMessageChunk(routeKey, update.content?.text)
   } else if (kind === 'tool_call') {
+    const { appId, chatId } = parseRouteKey(routeKey, primaryAppId)
+    outboundRouter.recordToolCall({
+      routeKey,
+      appId,
+      chatId,
+      toolCallId: update?.toolCallId || update?.callId || '',
+      rawName: update?.name || update?.kind || '',
+      args: update?.args || update?.rawInput || {},
+    })
     progress.onToolCall(routeKey, update)
   } else if (kind === 'tool_call_update') {
+    const { appId, chatId } = parseRouteKey(routeKey, primaryAppId)
+    outboundRouter.recordToolCall({
+      routeKey,
+      appId,
+      chatId,
+      toolCallId: update?.toolCallId || update?.callId || '',
+      rawName: update?.name || update?.kind || '',
+      args: update?.args || update?.rawInput || {},
+      status: update?.status || '',
+    })
     progress.onToolUpdate(routeKey, update)
   }
 })
@@ -326,6 +364,16 @@ async function handleClientRequest(msg) {
     const args = toolCall.args || toolCall.rawInput || {}
     const command = args.CommandLine || args.command || toolCall.title || ''
     const toolCallId = String(toolCall.toolCallId || toolCall.callId || '')
+
+    const { appId } = parseRouteKey(routeKey, primaryAppId)
+    outboundRouter.recordToolCall({
+      routeKey,
+      appId,
+      chatId,
+      toolCallId,
+      rawName: name,
+      args,
+    })
 
     // MCP 工具：带 mcp_ 前缀（桥内嵌 feishu 工具及用户显式配置的 MCP）直接放行
     const isMcp = String(name).startsWith('mcp_')
