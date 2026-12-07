@@ -109,8 +109,9 @@ export function createChatScheduler({
       const prevOverride = st.burst.items[0]?.override?.modelId || ''
       const curOverride = item.override?.modelId || ''
       const burstOnlyAttachments = !prevOverride && st.burst.items.every((x) => !x.text)
+      // 独立斜杠命令（如 /compact /bye）不与前面未发完的附件混批；
       // 刚连发了几张纯图，紧接着打 "/opus 对比一下"：并入同一批交给临时模型看图
-      if (prevOverride !== curOverride && !(burstOnlyAttachments && curOverride)) {
+      if (item.standalone || (prevOverride !== curOverride && !(burstOnlyAttachments && curOverride))) {
         flushBurst(chatId)
         return deliver(chatId, [item])
       }

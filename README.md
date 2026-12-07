@@ -131,7 +131,7 @@
 - 未显式配置 `MAX_SESSIONS` 时，并发上限自动按 `max(3, bot数)` 放开。
 
 #### 10. 内嵌回环出站 MCP 外设三件套
-桥启动时在 `127.0.0.1` 随机端口起一个零依赖 Streamable HTTP MCP 服务（每次启动生成 256-bit 随机 Bearer 令牌，URL 绑定 `app` 与 `chat` 防止多会话串发），随 `session/new` / `session/load` 自动注入给 `agy`：
+桥启动时在 `127.0.0.1` 随机端口起一个零依赖 Streamable HTTP MCP 服务（每次启动生成 256-bit 随机 Bearer 令牌，全局统一 URL，由桥按 ACP `sessionId` 精准路由防止多会话/多 Bot 串发），随 `session/new` / `session/load` 自动注入给 `agy`：
 - **`send_file`**：图片（≤10MB）直发原生图片消息；报告/HTML/PDF/压缩包（≤25MB）发文件附件；音频带 `voice: true` 时自动经 `ffmpeg` 转 `.opus` 发语音消息，并可补发文字原文。
 - **`rename_session`**：让 Agent 在定题或收尾时自己给飞书会话起短标题。
 - **`buzz_user`**：长任务收尾或用户要求「跑完叫我」时触发飞书应用内横幅 + 铃声加急（同时内置 ≥5 分钟长任务自动加急）。

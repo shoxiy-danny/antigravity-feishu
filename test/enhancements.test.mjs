@@ -464,3 +464,80 @@ test('TranscribeMcpClient 区分本机与远程模式：远程自动上传 /file
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('LarkBridge.editCard 遇 Axios ERR_BAD_REQUEST + 飞书 230020 频控码正确重试', async () => {
+  let attempts = 0
+  const client = {
+    im: {
+      message: {
+        patch: async () => {
+          attempts += 1
+          if (attempts < 2) {
+            const err = new Error('Request failed with status code 400')
+            err.code = 'ERR_BAD_REQUEST'
+            err.response = { data: { code: 230020, msg: 'Update the single messages too frequently' } }
+            throw err
+          }
+          return { code: 0 }
+        },
+      },
+    },
+  }
+  const bridge = new LarkBridge({ client })
+  const ok = await bridge.editCard('om_rate_1', { schema: '2.0', body: { elements: [] } })
+  assert.equal(ok, true)
+  assert.equal(attempts, 2)
+})
+
+test('AcpTransport 子进程退出后可同实例重启，且 close 会 reject 挂起请求', async () => {
+  const { AcpTransport } = await import('../src/acp-transport.js')
+  const echoScript = [
+    'process.stdin.setEncoding("utf8")',
+    'let buf = ""',
+    'process.stdin.on("data", (d) => {',
+    '  buf += d',
+    '  let i',
+    '  while ((i = buf.indexOf("\\n")) >= 0) {',
+    '    const line = buf.slice(0, i).trim()',
+    '    buf = buf.slice(i + 1)',
+    '    if (!line) continue',
+    '    const m = JSON.parse(line)',
+    '    if (m.method === "die") process.exit(1)',
+    '    if (m.method === "ping") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { pong: true } }) + "\\n")',
+    '  }',
+    '})',
+  ].join('\n')
+
+  const t = new AcpTransport({ bin: process.execPath, args: ['-e', echoScript] })
+  t.start()
+  assert.deepEqual(await t.request('ping', {}, { timeout: 2000 }), { pong: true })
+
+  const exitP = new Promise((r) => t.once('exit', r))
+  const dieP = t.request('die', {}, { timeout: 2000 }).catch((e) => e)
+  await exitP
+  assert.match(String((await dieP)?.message || ''), /进程退出/)
+
+  t.start()
+  assert.deepEqual(await t.request('ping', {}, { timeout: 2000 }), { pong: true })
+
+  const hangP = t.request('hang', {}, { timeout: 10000 }).catch((e) => e)
+  t.close()
+  assert.match(String((await hangP)?.message || ''), /transport 已关闭/)
+})
+
+test('createChatScheduler：附件短窗内紧跟 standalone 斜杠命令不混批', async () => {
+  const batches = []
+  const sched = createChatScheduler({
+    burstWaitMs: 120,
+    onDispatch: async (_chat, batch) => { batches.push(batch) },
+  })
+  sched.enqueue('c1', { text: '', blocks: [{ type: 'image' }], hasAttachment: true })
+  sched.enqueue('c1', { text: '/compact', blocks: [], standalone: true, hasAttachment: false })
+  await new Promise((r) => setTimeout(r, 180))
+  assert.equal(batches.length, 2)
+  assert.equal(batches[0].blocks.length, 1)
+  assert.equal(batches[0].text, '')
+  assert.equal(batches[1].text, '/compact')
+  assert.equal(batches[1].blocks.length, 0)
+  assert.equal(batches[1].standalone, true)
+})

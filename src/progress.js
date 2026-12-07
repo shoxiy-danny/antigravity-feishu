@@ -71,11 +71,10 @@ function stripCdPrefix(cmd) {
 export function shortPath(p) {
   const raw = String(p || '').trim()
   if (!raw) return ''
-  const one = raw.replace(/^\/+/, '')
-  const home = String(process.env.HOME || '').replace(/^\/+/, '')
-  const rel = home && (one === home || one.startsWith(`${home}/`))
-    ? `~${one.slice(home.length)}`
-    : one
+  const home = String(process.env.HOME || '').replace(/\/+$/, '')
+  const rel = home && (raw === home || raw.startsWith(`${home}/`))
+    ? `~${raw.slice(home.length)}`
+    : raw
   if (rel.length <= 52) return rel
   const parts = rel.split('/')
   return `…/${parts.slice(-2).join('/')}`
@@ -218,8 +217,10 @@ function extractOutputTexts(update) {
   return parts.join('\n')
 }
 
+const NON_SHELL_TEXT_TOOLS = new Set(['read_file', 'read', 'write_file', 'write', 'edit_file', 'edit'])
+
 // agy 对非零退出码仍可能返回 status='completed'，必须综合四类信号判定失败。
-export function isToolFailed(update) {
+export function isToolFailed(update, fallbackName = '') {
   const status = String(update?.status || '').toLowerCase()
   if (status === 'failed' || status === 'error' || status === 'cancelled' || status === 'rejected') {
     return true
@@ -231,6 +232,8 @@ export function isToolFailed(update) {
     if (typeof rawOut.exitCode === 'number' && rawOut.exitCode !== 0) return true
   }
   if (update?.isError === true || Boolean(update?.error)) return true
+  const toolName = String(update?.name || update?.kind || fallbackName || '').toLowerCase()
+  if (toolName && NON_SHELL_TEXT_TOOLS.has(toolName)) return false
   const text = extractOutputTexts(update)
   if (!text) return false
   return /Command exited with code (?!0\b)\d+|\[exit code: (?!0\])\d+\]|\[timed out after \d+ms\]|\[killed by signal:/i.test(text)
@@ -477,7 +480,7 @@ export function createProgressTracker({
     return s.rows.find((row) => row.callId && row.callId === callId) || null
   }
 
-  function settleTool(chatId, callId, failed) {
+  function settleTool(chatId, callId, failed, { force = false } = {}) {
     if (!callId) return false
     const status = failed ? 'failed' : 'completed'
     const live = cards.get(chatId)
@@ -486,7 +489,7 @@ export function createProgressTracker({
       if (liveRow.status === status) return true
       liveRow.status = status
       bump(live)
-      paint(chatId, live, { force: true })
+      paint(chatId, live, { force })
       return true
     }
     for (const entry of doneCards.get(chatId) || []) {
@@ -595,7 +598,8 @@ export function createProgressTracker({
       const status = String(update?.status || '').toLowerCase()
 
       if (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'rejected') {
-        settleTool(chatId, callId, isToolFailed(update))
+        const liveRow = findRowIn(cards.get(chatId), callId)
+        settleTool(chatId, callId, isToolFailed(update, liveRow?.name || ''))
         return
       }
 
@@ -624,7 +628,7 @@ export function createProgressTracker({
 
     // 审批卡点「拒绝」时立刻把对应工具行标红
     onToolRejected(chatId, callId) {
-      return settleTool(chatId, String(callId || ''), true)
+      return settleTool(chatId, String(callId || ''), true, { force: true })
     },
 
     // 运行中用户插话：用户消息已落在聊天底部，标记当前进度卡 moved，

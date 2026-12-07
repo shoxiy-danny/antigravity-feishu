@@ -23,16 +23,21 @@ export class AcpTransport extends EventEmitter {
 
   start() {
     if (this.#proc) return this
-    this.#proc = spawn(this.bin, this.args, {
+    this.#closed = false
+    this.#buf = ''
+    const proc = spawn(this.bin, this.args, {
       cwd: this.cwd,
       env: this.env ? { ...process.env, ...this.env } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    this.#proc.stdout.setEncoding('utf8')
-    this.#proc.stdout.on('data', (d) => this.#onData(d))
-    this.#proc.stderr.setEncoding('utf8')
-    this.#proc.stderr.on('data', (d) => this.emit('stderr', d))
-    this.#proc.on('exit', (code, signal) => {
+    this.#proc = proc
+    proc.stdin.on('error', (err) => this.emit('error', err))
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (d) => this.#onData(d))
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (d) => this.emit('stderr', d))
+    proc.on('exit', (code, signal) => {
+      if (this.#proc === proc) this.#proc = null
       this.#closed = true
       for (const { reject, timer } of this.#pending.values()) {
         clearTimeout(timer)
@@ -41,7 +46,7 @@ export class AcpTransport extends EventEmitter {
       this.#pending.clear()
       this.emit('exit', { code, signal })
     })
-    this.#proc.on('error', (err) => this.emit('error', err))
+    proc.on('error', (err) => this.emit('error', err))
     return this
   }
 
@@ -98,7 +103,11 @@ export class AcpTransport extends EventEmitter {
           }, timeout)
         : null
       this.#pending.set(id, { resolve, reject, timer })
-      this.#write({ jsonrpc: '2.0', id, method, params })
+      if (!this.#write({ jsonrpc: '2.0', id, method, params })) {
+        this.#pending.delete(id)
+        clearTimeout(timer)
+        reject(new Error('transport 不可写'))
+      }
     })
   }
 
@@ -123,10 +132,16 @@ export class AcpTransport extends EventEmitter {
   close() {
     if (this.#closed) return
     this.#closed = true
-    try {
-      this.#proc?.stdin.end()
-      this.#proc?.kill('SIGTERM')
-    } catch {}
+    const proc = this.#proc
+    this.#proc = null
+    for (const { reject, timer } of this.#pending.values()) {
+      clearTimeout(timer)
+      reject(new Error('transport 已关闭'))
+    }
     this.#pending.clear()
+    try {
+      proc?.stdin.end()
+      proc?.kill('SIGTERM')
+    } catch {}
   }
 }

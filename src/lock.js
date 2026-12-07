@@ -65,10 +65,7 @@ export class SingleInstance {
   }
 
   #installExitHooks() {
-    const release = () => this.release()
-    process.once('exit', release)
-    process.once('SIGINT', () => { release(); process.exit(0) })
-    process.once('SIGTERM', () => { release(); process.exit(0) })
+    process.once('exit', () => this.release())
   }
 
   release() {

@@ -34,10 +34,11 @@ test('loadBots 与 loadConfig：支持 1~4 bot、忽略空占位、自动扩容 
     FEISHU_APP_ID_5: '',
     FEISHU_APP_SECRET_5: '',
   }
-  // 即使继承的 process.env 带有别的 bot，.env 主配置仍优先
+  // 即使继承的 process.env 带有别的 bot（含 _6 后缀），.env 已配主 bot 时只认 .env 不误吃进程环境
   const fakeEnv = {
     FEISHU_APP_ID: 'cli_wrong_from_env',
     FEISHU_APP_SECRET: 'sec_wrong',
+    FEISHU_APP_ID_6: 'cli_other_project_bot',
   }
   const bots = loadBots(file, fakeEnv)
   assert.equal(bots.length, 4)
@@ -46,6 +47,14 @@ test('loadBots 与 loadConfig：支持 1~4 bot、忽略空占位、自动扩容 
   assert.equal(bots[0].isPrimary, true)
   assert.equal(bots[1].name, '二号机')
   assert.equal(bots[1].isPrimary, false)
+
+  const envOnly = loadBots({}, {
+    FEISHU_APP_ID: 'cli_env1',
+    FEISHU_APP_SECRET: 'sec_e1',
+    FEISHU_APP_ID_2: 'cli_env2',
+    FEISHU_APP_SECRET_2: 'sec_e2',
+  })
+  assert.deepEqual(envOnly.map((b) => b.appId), ['cli_env1', 'cli_env2'])
 
   // 未显式设 MAX_SESSIONS 时随 bot 数扩容到 4；单 bot 保持 3
   const cfg4 = loadConfig({ envFile: file, env: {} })
@@ -378,13 +387,46 @@ test('OutboundRouteMatcher + 单一 feishu MCP URL：多 bot 并发调用精准�
     assert.equal(rAmbiguous.result.isError, true)
     assert.match(rAmbiguous.result.content[0].text, /无法确定目标飞书会话/)
 
+    matcher.recordToolCall({ routeKey: 'cli_botB::oc_chatB', appId: 'cli_botB', chatId: 'oc_chatB', toolCallId: 'tc_b_only', rawName: 'mcp_feishu_send_file', args: { file_path: '/tmp/only-b.png' } })
+    const rConflict = await rpcCall('send_file', { file_path: '/tmp/other-a.png' })
+    assert.equal(rConflict.result.isError, true)
+    assert.match(rConflict.result.content[0].text, /无法确定目标飞书会话/)
+    const rKeepB = await rpcCall('send_file', { file_path: '/tmp/only-b.png' })
+    assert.equal(rKeepB.result.isError, false)
+
     assert.deepEqual(events, [
       { fn: 'send_file', appId: 'cli_botA', chatId: 'oc_chatA', filePath: '/tmp/a.png' },
       { fn: 'send_file', appId: 'cli_botB', chatId: 'oc_chatB', filePath: '/tmp/b.pdf' },
       { fn: 'rename_session', appId: 'cli_botA', chatId: 'oc_chatA', title: 'Demo Task' },
       { fn: 'buzz_user', appId: 'cli_botA', chatId: 'oc_chatA', text: 'Done' },
+      { fn: 'send_file', appId: 'cli_botB', chatId: 'oc_chatB', filePath: '/tmp/only-b.png' },
     ])
   } finally {
     await mcp.close()
+  }
+})
+
+test('SessionStore 按 sessionId 持久化 titles（/clear 后保留），sessionsCard 优先展示自定义标题', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-store-titles-'))
+  try {
+    const file = join(dir, 'sessions.json')
+    const store = new SessionStore(file, { primaryAppId: 'cli_a' })
+    const rk = makeRouteKey('cli_a', 'oc_1')
+    store.set(rk, { sessionId: 'sid_custom', title: '任务A' })
+    store.setTitle('sid_custom', '任务A')
+    store.clear(rk)
+    store.flush()
+
+    const reloaded = new SessionStore(file, { primaryAppId: 'cli_a' })
+    assert.equal(reloaded.titleOf('sid_custom'), '任务A')
+    const card = sessionsCard({
+      sessions: [{ sessionId: 'sid_custom', title: '原始长首句', updatedAt: new Date().toISOString() }],
+      currentId: 'sid_other',
+      titles: reloaded.titlesSnapshot(),
+    })
+    const btn = card.body.elements.find((e) => e.tag === 'button')
+    assert.match(btn.text.content, /任务A/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

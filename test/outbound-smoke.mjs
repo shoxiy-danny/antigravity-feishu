@@ -114,6 +114,7 @@ try {
     im: {
       image: {
         create: async (p) => {
+          p.data?.image?.on?.('error', () => {})
           p.data?.image?.destroy?.()
           sent.push({ api: 'image.create', data: p.data })
           return { image_key: 'img_k_1' }
@@ -121,6 +122,7 @@ try {
       },
       file: {
         create: async (p) => {
+          p.data?.file?.on?.('error', () => {})
           p.data?.file?.destroy?.()
           sent.push({ api: 'file.create', file_type: p.data.file_type, file_name: p.data.file_name })
           return { file_key: 'file_k_1' }

@@ -98,11 +98,10 @@ export function isDangerousRemovalPath(rawPath, cwd = HOME) {
   return isProtectedDir(absolute)
 }
 
-function tokensAfterRm(command) {
-  const match = command.match(/(?:^|[;&|\n`\s(])(?:sudo\s+)*(?:\/bin\/)?rm(?=\s|$)/)
-  if (!match || match.index == null) return []
-  const rest = command.slice(match.index + match[0].length)
-  const cut = rest.search(/[;&|\n]/)
+const RM_TOKEN_GLOBAL = /(?:^|[;&|\n`\s(])(?:sudo\s+)*(?:\/bin\/)?rm(?=\s|$)/g
+
+function parseRmArgs(rest) {
+  const cut = rest.search(/[;&|\n)`}]/)
   const args = (cut < 0 ? rest : rest.slice(0, cut)).trim()
   const out = []
   let seenEnd = false
@@ -117,31 +116,44 @@ function tokensAfterRm(command) {
   return out
 }
 
-function findLooksBroad(command) {
-  const at = command.search(/\bfind\b/)
+function findLooksBroad(segment) {
+  const at = segment.search(/\bfind\b/)
   if (at < 0) return true
-  const seg = command.slice(at).split(/[;|&\n]/)[0]
+  const seg = segment.slice(at).split(/[;|&\n)]/)[0]
   // 带 -name / -type 之类限定的 find 是有界的，删的都是指定模式
   if (/\s-(?:name|path|iname|ipath|regex|type|size|newer)\b/.test(seg)) return false
   const start = seg.replace(/^\s*find\s+/, '').split(/\s+/).filter((t) => t && !t.startsWith('-'))[0] || '.'
   return isDangerousRemovalPath(start)
 }
 
-function xargsLooksBroad(command) {
-  const m = command.match(/\bxargs\b[\s\S]{0,80}\brm\b/)
+function xargsLooksBroad(segment) {
+  const m = segment.match(/\bxargs\b[\s\S]{0,80}\brm\b/)
   if (!m) return true
-  const head = command.slice(0, m.index + 5)
+  const head = segment.slice(0, m.index + 5)
   if (/\bfind\b/.test(head)) return findLooksBroad(head)
   // `ls *.log | xargs rm` 这类有界通配放行，其余说不清来源的仍拦
   if (/\*\.[A-Za-z0-9]+/.test(head)) return false
   return true
 }
 
-function rmLooksBroad(command) {
-  const paths = tokensAfterRm(command)
-  if (paths.length === 0) return true
-  if (paths.every((path) => SKILL_RE.test(normalize(path)))) return false
-  return paths.some((path) => isDangerousRemovalPath(path))
+function rmCallsInSegment(segment) {
+  const calls = []
+  for (const m of segment.matchAll(RM_TOKEN_GLOBAL)) {
+    const ownedByXargs = /\bxargs\b[\s\S]{0,40}$/.test(segment.slice(0, m.index))
+    if (ownedByXargs) continue
+    calls.push(parseRmArgs(segment.slice(m.index + m[0].length)))
+  }
+  return calls
+}
+
+function rmLooksBroad(segment) {
+  const calls = rmCallsInSegment(segment)
+  if (!calls.length) return false
+  return calls.some((paths) => {
+    if (paths.length === 0) return true
+    if (paths.every((path) => SKILL_RE.test(normalize(path)))) return false
+    return paths.some((path) => isDangerousRemovalPath(path))
+  })
 }
 
 
@@ -167,18 +179,19 @@ function codeOnly(command) {
   return out
 }
 
-// 引号里可能藏着真要执行的 shell（`bash -c '...'`），单独捞出来再扫一遍。
+// 引号里可能藏着真要执行的 shell（`bash -c '...'` / `bash -lc '...'`），单独捞出来再扫一遍。
 function shellPayloads(command) {
   const out = []
-  const re = /\b(?:bash|sh|zsh|dash)\s+-c\s+(['"])([\s\S]*?)\1/g
+  const re = /\b(?:bash|sh|zsh|dash)(?:\s+-[a-zA-Z]+)*\s+-[a-zA-Z]*c\s+(['"])([\s\S]*?)\1/g
   let m
   while ((m = re.exec(command))) out.push(m[2])
   return out
 }
 
 export function classifyDanger(name, args) {
-  if (name !== 'bash') return null
-  const command = String(args?.command || '')
+  const isShell = name === 'bash' || name === 'run_command'
+  if (!isShell) return null
+  const command = String(args?.command ?? args?.CommandLine ?? '')
   if (!command.trim()) return null
   return classifyCommand(command)
 }
@@ -197,21 +210,17 @@ function classifyCommand(command) {
     if (k) return k
   }
 
-  if ((FIND_DELETE.test(masked) && findLooksBroad(masked)) || (XARGS_RM.test(masked) && xargsLooksBroad(masked))) {
-    return '批量删除'
-  }
-  if (RM_TOKEN.test(masked) && !rmOwnedByXargs(masked) && rmLooksBroad(masked)) {
-    return '未点名或大范围 rm'
+  // 按复合命令分隔符拆段逐段检查，防止 `rm /tmp/a && rm -rf /` 等拼接绕过
+  const segments = masked.split(/(?:&&|\|\||;|\n)/).map((s) => s.trim()).filter(Boolean)
+  for (const seg of segments) {
+    if ((FIND_DELETE.test(seg) && findLooksBroad(seg)) || (XARGS_RM.test(seg) && xargsLooksBroad(seg))) {
+      return '批量删除'
+    }
+    if (RM_TOKEN.test(seg) && rmLooksBroad(seg)) {
+      return '未点名或大范围 rm'
+    }
   }
   return null
-}
-
-// rm 的输入来自 xargs 时（`ls *.log | xargs rm`），由 xargsLooksBroad 判断来源是否有界，
-// 这里不再二次拦截，否则有界的情况会误报。
-function rmOwnedByXargs(command) {
-  const m = command.match(/(?:^|[;&|\n`\s(])(?:sudo\s+)*(?:\/bin\/)?rm(?=\s|$)/)
-  if (!m) return false
-  return /\bxargs\b[\s\S]{0,40}$/.test(command.slice(0, m.index))
 }
 
 function regexDanger(text, strict) {

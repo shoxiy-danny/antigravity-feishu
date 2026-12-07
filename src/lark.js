@@ -1,13 +1,15 @@
 // 飞书接入层：WS 长连接收消息，卡片发送与节流改写，附件收发。
 // 与同机其他飞书应用隔离：独立 appId、独立进程、独立日志。
 import { createReadStream, existsSync, statSync, unlinkSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { basename, extname, join, resolve } from 'node:path'
 import * as lark from '@larksuiteoapi/node-sdk'
 
-const EDIT_RATE_CODE = 230429
+const execFileAsync = promisify(execFile)
+const EDIT_RATE_CODES = new Set([230020, 230429])
 const EDIT_RETRY_DELAYS = [500, 1200]
 const TEXT_LIMIT = 18000
 const FALLBACK_LIMIT = 12000
@@ -379,10 +381,6 @@ export function finalReplyCard(alias, markdown) {
   }
 }
 
-export function proseCard(alias, markdown, { done = false } = {}) {
-  return done ? finalReplyCard(alias, markdown) : markdownToFeishuCard('', markdown)
-}
-
 // 降级卡：当 2.0 复杂卡（含原生 table 等）被飞书拒收时，退化成极简单 markdown 1.0 卡保证消息必达
 export function fallbackMarkdownCard(title, markdown, template = 'blue') {
   const raw = String(markdown ?? '')
@@ -459,20 +457,8 @@ export class LarkBridge {
     } catch {}
   }
 
-  toolPanel(opts) {
-    return toolPanel(opts)
-  }
-
-  toolLabel(label, suffix) {
-    return toolLabel(label, suffix)
-  }
-
   progressCard(opts) {
     return progressCard(opts)
-  }
-
-  proseCard(alias, markdown, opts) {
-    return proseCard(alias, markdown, opts)
   }
 
   async sendCard(chatId, card) {
@@ -513,7 +499,7 @@ export class LarkBridge {
           data: { content },
         })
         if (resp?.code && resp.code !== 0) {
-          if (resp.code === EDIT_RATE_CODE && retryable) {
+          if (EDIT_RATE_CODES.has(Number(resp.code)) && retryable) {
             await sleep(EDIT_RETRY_DELAYS[attempt])
             continue
           }
@@ -524,8 +510,8 @@ export class LarkBridge {
       } catch (err) {
         lastErr = err
         const data = err?.response?.data
-        const code = err?.code ?? data?.code
-        if (code === EDIT_RATE_CODE && retryable) {
+        const code = data?.code ?? err?.code
+        if (EDIT_RATE_CODES.has(Number(code)) && retryable) {
           await sleep(EDIT_RETRY_DELAYS[attempt])
           continue
         }
@@ -698,15 +684,14 @@ export class LarkBridge {
       if (ext !== '.opus') {
         tempOpus = join(tmpdir(), `agy-voice-${randomUUID()}.opus`)
         try {
-          execFileSync('ffmpeg', ['-y', '-i', filePath, '-c:a', 'libopus', '-b:a', '32k', tempOpus], {
+          await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-c:a', 'libopus', '-b:a', '32k', tempOpus], {
             timeout: 30000,
-            stdio: 'ignore',
           })
           uploadPath = tempOpus
         } catch (err) {
-          process.stderr.write(`[lark] ffmpeg 转 opus 失败: ${err?.message || err}\n`)
           try { unlinkSync(tempOpus) } catch {}
           tempOpus = ''
+          throw new Error(`语音转 opus 失败: ${err?.message || err}`)
         }
       }
       try {

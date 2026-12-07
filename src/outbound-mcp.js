@@ -2,6 +2,8 @@
 // 把飞书出站发文件能力以标准 MCP 工具 send_file 暴露给 agy，不改系统提示词，不暴露飞书密钥。
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { homedir } from 'node:os'
+import { resolve as resolvePath } from 'node:path'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
@@ -24,9 +26,17 @@ function parseArgsObject(rawArgs) {
   return {}
 }
 
+function normalizeFilePathKey(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  if (s === '~') return homedir()
+  if (s.startsWith('~/')) return resolvePath(homedir(), s.slice(2))
+  return s.startsWith('/') ? resolvePath(s) : s
+}
+
 function normalizeArgKey(toolName, rawArgs) {
   const args = parseArgsObject(rawArgs)
-  if (toolName === 'send_file') return String(args.file_path || '').trim()
+  if (toolName === 'send_file') return normalizeFilePathKey(args.file_path)
   if (toolName === 'rename_session') return String(args.title || '').trim()
   if (toolName === 'buzz_user') return String(args.text || '').trim()
   return ''
@@ -135,14 +145,15 @@ export class OutboundRouteMatcher {
       if (exactIdx !== -1) return this.#takeAt(exactIdx, 'exact')
     }
 
-    // 2. 该工具当前所有待匹配记录均来自同一会话（兼容 tool_call 尚未带 rawInput 或 ~ 路径差异）
+    // 2. 该工具当前所有待匹配记录均来自同一会话且参数不冲突（兼容 tool_call 尚未带 rawInput）
     const sameToolIndices = []
     const routeSet = new Set()
     for (let i = 0; i < this.#queue.length; i += 1) {
-      if (this.#queue[i].toolName === normTool) {
-        sameToolIndices.push(i)
-        routeSet.add(`${this.#queue[i].appId}::${this.#queue[i].chatId}`)
-      }
+      const e = this.#queue[i]
+      if (e.toolName !== normTool) continue
+      if (key && e.argKey && e.argKey !== key) continue
+      sameToolIndices.push(i)
+      routeSet.add(`${e.appId}::${e.chatId}`)
     }
     if (sameToolIndices.length && routeSet.size === 1) {
       return this.#takeAt(sameToolIndices[0], 'tool')
@@ -462,7 +473,6 @@ export class OutboundMcpServer {
 
   async #dispatch(msg, ctx) {
     const { appId = '', chatId = '' } = ctx || {}
-    const tag = appId ? `${appId}::${chatId}` : chatId
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined
     const method = msg.method
 

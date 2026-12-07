@@ -91,6 +91,7 @@ test('detailOf 兼容 agy 大写驼峰参数、剥 cd 前缀、解析 heredoc', 
   assert.equal(detailOf('run_command', { CommandLine: 'cd /tmp && echo hi' }), 'echo hi')
   assert.equal(detailOf('run_command', { CommandLine: "python3 - <<'PY'\n# comment\nprint(1)\nPY" }), 'python3 print(1)')
   assert.equal(detailOf('read_file', { Path: `${process.env.HOME}/Projects/antigravity-feishu/src/index.js` }), '~/Projects/antigravity-feishu/src/index.js')
+  assert.equal(detailOf('read_file', { Path: '/tmp/a.txt' }), '/tmp/a.txt')
   assert.equal(detailOf('search_web', { query: 'feishu card 2.0' }), 'feishu card 2.0')
 })
 
@@ -109,6 +110,11 @@ test('isToolFailed 识别 agy status=completed 但 exit_code 非零的情况', (
   }), true)
   assert.equal(isToolFailed({ status: 'failed' }), true)
   assert.equal(isToolFailed({ status: 'completed', rawOutput: { isError: true } }), true)
+  assert.equal(isToolFailed({
+    name: 'read_file',
+    status: 'completed',
+    rawOutput: { output: 'log line: Command exited with code 1' },
+  }), false)
 })
 
 // ── 状态机核心行为 ───────────────────────────────────────────────────────
@@ -406,4 +412,23 @@ test('onSteer 标记旧进度卡迁出：在途工具原地变绿，插话后的
   assert.equal(endRes.finalCard?.alias, 'g4n')
   assert.equal(endRes.finalCard?.text, '插话也一并处理好了')
   assert.ok(endRes.finalCard?.msgId)
+})
+
+test('并行工具集中完成走防抖合并，避免瞬间连打 editCard 触发频控', async () => {
+  const lark = makeMockLark()
+  const pt = createProgressTracker({ lark, aliasOf: () => 'g4n', contextPctOf: () => 5, debounceMs: 50 })
+  const turn = pt.onTurnStart('c-burst')
+  await sleep(70)
+  for (let i = 1; i <= 5; i++) {
+    pt.onToolCall('c-burst', { toolCallId: `p${i}`, name: 'read_file', args: { Path: `/tmp/f${i}.js` } })
+  }
+  await sleep(70)
+  const before = lark.edits.length
+  for (let i = 1; i <= 5; i++) {
+    pt.onToolUpdate('c-burst', { toolCallId: `p${i}`, name: 'read_file', status: 'completed' })
+  }
+  await sleep(80)
+  const delta = lark.edits.length - before
+  assert.ok(delta <= 2, `期望合并为 ≤2 次 editCard，实际 ${delta} 次`)
+  await pt.onTurnEnd('c-burst', { turn })
 })

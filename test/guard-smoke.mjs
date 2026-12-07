@@ -31,14 +31,22 @@ const cases = [
   ['mysql -e "drop database x"', 'x'],
   ['mkfs.ext4 /dev/sda1', 'x'],
   ['bash -c \'rm -rf ~/Projects\'', 'x'],
+  ['rm /tmp/a && rm -rf /', 'x'],
+  ['ls *.log | xargs rm && rm -rf ~', 'x'],
+  ['find /tmp -name "*.tmp" -delete && find / -delete', 'x'],
+  ['(rm -rf ~/Projects)', 'x'],
+  ['bash -lc \'rm -rf /\'', 'x'],
+  ['rm -rf ~/.gemini', 'x'],
 ]
 
 let pass = 0, fail = 0
 for (const [cmd, want] of cases) {
-  const got = classifyDanger('bash', { command: cmd })
-  const ok = want === null ? got === null : got !== null
-  if (ok) pass++
-  else { fail++; console.log(`✗ ${cmd}\n   期望${want === null ? '放行' : '拦截'}，实际 ${got === null ? '放行' : `拦截(${got})`}`) }
+  for (const [tool, args] of [['bash', { command: cmd }], ['run_command', { CommandLine: cmd }]]) {
+    const got = classifyDanger(tool, args)
+    const ok = want === null ? got === null : got !== null
+    if (ok) pass++
+    else { fail++; console.log(`✗ [${tool}] ${cmd}\n   期望${want === null ? '放行' : '拦截'}，实际 ${got === null ? '放行' : `拦截(${got})`}`) }
+  }
 }
 // 非 bash 工具不该被判
 if (classifyDanger('read_file', { path: '/etc/passwd' }) === null) pass++; else { fail++; console.log('✗ 非 bash 工具被误判') }

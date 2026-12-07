@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 
 export const ROUTE_SEP = '::'
 const MAX_ORIGINS = 200
+const MAX_TITLES = 200
 
 export function makeRouteKey(appId, chatId) {
   const c = String(chatId || '').trim()
@@ -47,7 +48,7 @@ export function createSingleFlight() {
 
 export class SessionStore {
   #path
-  #data = { sessions: {}, origins: {} }
+  #data = { sessions: {}, origins: {}, titles: {} }
   #dirty = false
   #timer = null
 
@@ -66,6 +67,7 @@ export class SessionStore {
         this.#data = {
           sessions: parsed.sessions,
           origins: parsed.origins && typeof parsed.origins === 'object' ? parsed.origins : {},
+          titles: parsed.titles && typeof parsed.titles === 'object' ? parsed.titles : {},
         }
       }
     } catch (err) {
@@ -179,5 +181,28 @@ export class SessionStore {
 
   originsSnapshot() {
     return { ...(this.#data.origins || {}) }
+  }
+
+  setTitle(sessionId, title) {
+    const sid = String(sessionId || '').trim()
+    const clean = String(title || '').trim().slice(0, 60)
+    if (!sid || !clean) return ''
+    if (!this.#data.titles || typeof this.#data.titles !== 'object') this.#data.titles = {}
+    delete this.#data.titles[sid]
+    this.#data.titles[sid] = clean
+    const keys = Object.keys(this.#data.titles)
+    while (keys.length > MAX_TITLES) {
+      delete this.#data.titles[keys.shift()]
+    }
+    this.#touch()
+    return clean
+  }
+
+  titleOf(sessionId) {
+    return this.#data.titles?.[String(sessionId || '')] || ''
+  }
+
+  titlesSnapshot() {
+    return { ...(this.#data.titles || {}) }
   }
 }

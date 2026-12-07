@@ -17,17 +17,16 @@ export class AcpClient extends EventEmitter {
     this.#t.on('notification', (msg) => this.#onNotification(msg))
     this.#t.on('clientRequest', (msg) => this.emit('clientRequest', msg))
     this.#t.on('stderr', (d) => this.emit('stderr', d))
-    this.#t.on('exit', (info) => this.emit('exit', info))
+    this.#t.on('exit', (info) => {
+      this.#sessions.clear()
+      this.emit('exit', info)
+    })
     this.#t.on('error', (err) => this.emit('error', err))
     this.#t.on('badline', (line) => this.emit('badline', line))
   }
 
   get transport() {
     return this.#t
-  }
-
-  get initInfo() {
-    return this.#init
   }
 
   start() {

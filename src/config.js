@@ -65,12 +65,14 @@ export function loadExtraMcpServers({ json = '', file = '' } = {}) {
 // 解析多 bot 凭据：支持 FEISHU_APP_ID / FEISHU_APP_SECRET（主 bot）及 _2、_3、_4… 后缀。
 // 同一编号中 appId 与 appSecret 均为空视为未启用；只配其一或 appId 重复则直接报错。
 export function loadBots(file = {}, env = process.env) {
-  const get = (k, d = '') => (file[k] !== undefined ? file[k] : env[k] !== undefined ? env[k] : d)
+  const hasFilePrimary = Boolean(String(file?.FEISHU_APP_ID || file?.FEISHU_APP_ID_1 || '').trim())
+  const get = (k, d = '') => (file[k] !== undefined ? file[k] : (!hasFilePrimary && env[k] !== undefined ? env[k] : d))
   const trim = (k, d = '') => String(get(k, d) ?? '').trim()
   const globalDomain = trim('FEISHU_DOMAIN', '')
 
   const suffixes = new Set()
-  for (const src of [env, file]) {
+  const scanSources = hasFilePrimary ? [file] : [env, file]
+  for (const src of scanSources) {
     if (!src || typeof src !== 'object') continue
     for (const k of Object.keys(src)) {
       const m = k.match(/^FEISHU_(?:APP_ID|APP_SECRET|BOT_NAME|DOMAIN)_([2-9]|[1-9]\d+)$/)
@@ -145,7 +147,6 @@ export function loadConfig({ envFile, env = process.env } = {}) {
     enableMcp,
     extraMcpServers,
     maxSessions,
-    streamIntervalMs: Number(get('STREAM_INTERVAL_MS', '1200')),
     progressDebounceMs: Number(get('PROGRESS_DEBOUNCE_MS', '300')),
     idleMs: Number(get('IDLE_MS', String(30 * 60 * 1000))),
     approvalTimeoutMs: Number(get('APPROVAL_TIMEOUT_MS', String(10 * 60 * 1000))),

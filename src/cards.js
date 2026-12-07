@@ -428,6 +428,7 @@ export function sessionsCard({
   currentId,
   owners = {},
   origins = {},
+  titles = {},
   page = 1,
   pageSize = 8,
   token = 's',
@@ -459,7 +460,8 @@ export function sessionsCard({
     const originName = s.sessionId ? origins?.[s.sessionId] : ''
     const occupied = Boolean(owner)
     const when = formatSessionTime(s.updatedAt)
-    const title = (s.title || '未命名').slice(0, 32)
+    const rawTitle = (s.sessionId ? titles?.[s.sessionId] : '') || s.title || ''
+    const title = (rawTitle || '未命名').slice(0, 32)
     const btnText = occupied
       ? `[占用] ${n}. ${title}`
       : `${isCur ? '* ' : ''}${n}. ${title}`
@@ -468,7 +470,7 @@ export function sessionsCard({
       text: btnText,
       type: isCur ? 'primary' : 'default',
       disabled: occupied,
-      value: occupied ? null : { act: 'resume', v: s.sessionId, title: s.title || '' },
+      value: occupied ? null : { act: 'resume', v: s.sessionId, title: rawTitle },
     }))
     const ownerTag = owner
       ? (owner.busy ? `运行中：${owner.botName || '其他窗口'}` : `占用：${owner.botName || '其他窗口'}`)

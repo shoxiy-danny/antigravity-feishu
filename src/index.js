@@ -69,12 +69,25 @@ if (!cfg.bots.length) {
   process.exit(1)
 }
 
+function pad2(n) {
+  return String(n).padStart(2, '0')
+}
+
+function localDateStr(d = new Date()) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+function localDateTimeStr(d = new Date()) {
+  return `${localDateStr(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
 mkdirSync(cfg.logDir, { recursive: true })
 function log(...args) {
-  const line = `[${new Date().toISOString()}] ${args.join(' ')}\n`
+  const now = new Date()
+  const line = `[${now.toISOString()}] ${args.join(' ')}\n`
   process.stdout.write(line)
   try {
-    appendFileSync(join(cfg.logDir, `agy-bridge_${new Date().toISOString().slice(0, 10)}.log`), line)
+    appendFileSync(join(cfg.logDir, `agy-bridge_${localDateStr(now)}.log`), line)
   } catch {}
 }
 
@@ -179,6 +192,8 @@ const outboundMcp = new OutboundMcpServer({
     const r = resolveMcpRoute(chatId, ctx)
     const clean = String(title || '').trim().slice(0, 60)
     if (!clean) throw new Error('标题不能为空')
+    const rec = store.get(r.routeKey)
+    if (rec?.sessionId) store.setTitle(rec.sessionId, clean)
     store.patch(r.routeKey, { title: clean })
     return `会话标题已改为「${clean}」`
   },
@@ -205,13 +220,21 @@ function mcpServersFor(routeKey) {
 }
 
 // ---------- ACP 客户端 ----------
+let shuttingDown = false
 const acp = new AcpClient({ bin: cfg.agyBin })
 acp.on('stderr', (d) => log('[agy]', d.trim().slice(0, 300)))
 acp.on('error', (e) => log('[agy error]', e.message))
 acp.on('exit', (info) => {
   log('[agy] 进程退出', JSON.stringify(info))
   askManager.cancelAllRoutes('agy 进程已断开')
-  setTimeout(() => restartAgy(), 2000)
+  if (shuttingDown) return
+  initDone = false
+  sidToRoute.clear()
+  // 留短窗让在途 runTurn 发出错误卡并刷盘，随后非零退出交由 systemd 拉起新进程完整恢复会话
+  setTimeout(() => {
+    store.flush()
+    process.exit(1)
+  }, 1500)
 })
 
 // 每个 chat 的活动轮次状态（进度卡与正文缓冲交由 progress 管理）
@@ -499,13 +522,6 @@ async function ensureAgy() {
   })
 }
 
-function restartAgy() {
-  log('[agy] 尝试重启')
-  initDone = false
-  sidToRoute.clear()
-  ensureAgy().catch((e) => log('[agy] 重启失败', e.message))
-}
-
 // ---------- 并发上限 ----------
 // 3.5G 内存的机器，实测单会话约 180MB、3 并发 267MB。上限设 3，超出的排队而不是拒绝。
 // 排队只排"同一时刻太多人在问"，不排队的话会话数一多就把内存吃穿。
@@ -537,12 +553,16 @@ function touch(chatId) {
   lastUsed.set(chatId, Date.now())
 }
 
+function isRouteBusy(routeKey) {
+  const st = active.get(routeKey)
+  return Boolean(st?.busy || st?.pending?.size || askManager.hasPending(routeKey) || scheduler.isBusy(routeKey))
+}
+
 async function reapIdleSessions() {
   const now = Date.now()
   for (const [sessionId, routeKey] of [...sidToRoute.entries()]) {
     if (sessionFlight.has(routeKey)) continue
-    const st = active.get(routeKey)
-    if (st?.busy || st?.pending?.size || askManager.hasPending(routeKey) || scheduler.isBusy(routeKey)) continue
+    if (isRouteBusy(routeKey)) continue
     const used = lastUsed.get(routeKey) || 0
     if (now - used < IDLE_MS) continue
     try {
@@ -584,15 +604,13 @@ function activeHolderOf(sessionId, selfRouteKey = '') {
   if (liveKey && liveKey !== selfRouteKey) {
     const { appId } = parseRouteKey(liveKey, primaryAppId)
     if (bots.has(appId)) {
-      const busy = Boolean(active.get(liveKey)?.busy || active.get(liveKey)?.pending?.size || askManager.hasPending(liveKey) || scheduler.isBusy(liveKey))
-      return { routeKey: liveKey, appId, botName: botLabel(appId) || '其他窗口', busy }
+      return { routeKey: liveKey, appId, botName: botLabel(appId) || '其他窗口', busy: isRouteBusy(liveKey) }
     }
   }
   for (const rec of store.findBySessionId(sid, primaryAppId)) {
     if (rec.key === selfRouteKey) continue
     if (!bots.has(rec.appId)) continue
-    const busy = Boolean(active.get(rec.key)?.busy || active.get(rec.key)?.pending?.size || askManager.hasPending(rec.key) || scheduler.isBusy(rec.key))
-    return { routeKey: rec.key, appId: rec.appId, botName: botLabel(rec.appId) || '其他窗口', busy }
+    return { routeKey: rec.key, appId: rec.appId, botName: botLabel(rec.appId) || '其他窗口', busy: isRouteBusy(rec.key) }
   }
   return null
 }
@@ -601,15 +619,13 @@ function buildSessionMeta(selfRouteKey) {
   const owners = {}
   for (const rec of store.list(primaryAppId)) {
     if (!rec.sessionId || rec.key === selfRouteKey || !bots.has(rec.appId)) continue
-    const busy = Boolean(active.get(rec.key)?.busy || active.get(rec.key)?.pending?.size || askManager.hasPending(rec.key) || scheduler.isBusy(rec.key))
-    owners[rec.sessionId] = { botName: botLabel(rec.appId) || '其他窗口', busy }
+    owners[rec.sessionId] = { botName: botLabel(rec.appId) || '其他窗口', busy: isRouteBusy(rec.key) }
   }
   for (const [sid, rk] of sidToRoute.entries()) {
     if (rk === selfRouteKey || owners[sid]) continue
     const { appId } = parseRouteKey(rk, primaryAppId)
     if (!bots.has(appId)) continue
-    const busy = Boolean(active.get(rk)?.busy || active.get(rk)?.pending?.size || askManager.hasPending(rk) || scheduler.isBusy(rk))
-    owners[sid] = { botName: botLabel(appId) || '其他窗口', busy }
+    owners[sid] = { botName: botLabel(appId) || '其他窗口', busy: isRouteBusy(rk) }
   }
   const origins = {}
   if (bots.size > 1) {
@@ -618,7 +634,8 @@ function buildSessionMeta(selfRouteKey) {
       if (label) origins[sid] = label
     }
   }
-  return { owners, origins }
+  const titles = store.titlesSnapshot()
+  return { owners, origins, titles }
 }
 
 // 单飞加载：同一 routeKey 并发调用共享同一次 loadSession/newSession，彻底杜绝预热与入站互杀
@@ -884,11 +901,17 @@ async function onMessage(appId, msg) {
     || Boolean(msg.extraImages?.length)
     || Boolean(msg.extraFiles?.length)
   const ackEmoji = body.toLowerCase() === '/stop' ? 'OK' : 'THUMBSUP'
+  let reacted = false
+  const reactOnce = (emoji = ackEmoji) => {
+    if (reacted) return
+    reacted = true
+    void bridge.react(messageId, emoji)
+  }
 
   // 单轮临时模型："/opus 任务内容"（支持纯文本或带附件，跑完自动切回原模型）
   const override = parseModelOverride(body)
   if (override) {
-    void bridge.react(messageId, ackEmoji)
+    reactOnce()
     if (!override.body && !hasRawAttachment) {
       await bridge.sendText(
         chatId,
@@ -901,14 +924,16 @@ async function onMessage(appId, msg) {
     // 桥内置斜杠命令只认不带附件的文本消息
     const pureText = (messageType === 'text' || messageType === 'post') && !hasRawAttachment
     if (pureText && body.startsWith('/')) {
-      void bridge.react(messageId, ackEmoji)
+      reactOnce()
       const ok = await handleCommand(routeKey, body)
       if (ok) return
     }
     // 当前窗口有待答提问卡时，直接打字即提交自定义回答（不进排队）
     if (pureText && body && askManager.hasPending(routeKey)) {
-      void bridge.react(messageId, 'OK')
-      if (askManager.answerText(routeKey, body)) return
+      if (askManager.answerText(routeKey, body)) {
+        reactOnce('OK')
+        return
+      }
     }
   }
 
@@ -939,7 +964,7 @@ async function onMessage(appId, msg) {
     return
   }
 
-  if (!override) void bridge.react(messageId, ackEmoji)
+  reactOnce()
   scheduler.enqueue(routeKey, {
     text: body,
     blocks: attach?.blocks || [],
@@ -1072,30 +1097,30 @@ async function runTurn(routeKey, batch) {
       const sid = st.sessionId
       let restoreInfo = null
 
-      if (override?.modelId) {
-        const freshBefore = acp.session(sid) || st
-        const prevModel = currentModelId(freshBefore)
-        const prevEffort = currentEffort(freshBefore)
-        const startEpoch = modelManualEpoch.get(routeKey) || 0
-        try {
-          if (override.modelId !== prevModel) {
-            await acp.setConfig(sid, 'model', override.modelId)
-          }
-          const afterModel = acp.session(sid) || freshBefore
-          const wantTop = topEffortFor(afterModel, override.modelId)
-          if (wantTop && currentEffort(afterModel) !== wantTop) {
-            await acp.setConfig(sid, 'thought_level', wantTop)
-          }
-          restoreInfo = { sid, prevModel, prevEffort, startEpoch }
-          activeModelId = currentModelId(acp.session(sid)) || override.modelId
-          log('[override] 单轮临时切换 →', logTag(routeKey), override.modelId, wantTop || '不分档')
-        } catch (err) {
-          log('[override] 临时切模型失败，中止本轮', logTag(routeKey), override.modelId, err.message)
-          throw new Error(`临时切换到 ${modelNameById(override.modelId)} 失败：${err.message}`)
-        }
-      }
-
       try {
+        if (override?.modelId) {
+          const freshBefore = acp.session(sid) || st
+          const prevModel = currentModelId(freshBefore)
+          const prevEffort = currentEffort(freshBefore)
+          const startEpoch = modelManualEpoch.get(routeKey) || 0
+          restoreInfo = { sid, prevModel, prevEffort, startEpoch }
+          try {
+            if (override.modelId !== prevModel) {
+              await acp.setConfig(sid, 'model', override.modelId)
+            }
+            const afterModel = acp.session(sid) || freshBefore
+            const wantTop = topEffortFor(afterModel, override.modelId)
+            if (wantTop && currentEffort(afterModel) !== wantTop) {
+              await acp.setConfig(sid, 'thought_level', wantTop)
+            }
+            activeModelId = currentModelId(acp.session(sid)) || override.modelId
+            log('[override] 单轮临时切换 →', logTag(routeKey), override.modelId, wantTop || '不分档')
+          } catch (err) {
+            log('[override] 临时切模型失败，中止本轮', logTag(routeKey), override.modelId, err.message)
+            throw new Error(`临时切换到 ${modelNameById(override.modelId)} 失败：${err.message}`)
+          }
+        }
+
         const isCompact = /^\/compact(?:\s|$)/i.test(String(text || '').trim())
         const beforeUsage = isCompact && acp.session(sid)?.contextUsage
           ? { ...acp.session(sid).contextUsage }
@@ -1260,7 +1285,7 @@ function friendlyError(err) {
 
 // /model、/effort、/sessions 发出去的交互卡记在这里，下次发新卡前先把上一张折叠掉；超时自动锁卡。
 const cfgCards = new Map() // routeKey -> { msgId, timer }
-const sessionPickers = new Map() // token -> { routeKey, sessions, currentId, owners, origins, ts }
+const sessionPickers = new Map() // token -> { routeKey, sessions, currentId, ts }
 
 function pruneSessionPickers() {
   const cutoff = Date.now() - 15 * 60_000
@@ -1370,17 +1395,21 @@ async function handleCommand(routeKey, raw) {
       return true
     }
     const rec = store.get(routeKey)
-    const { owners, origins } = buildSessionMeta(routeKey)
+    const { owners, origins, titles } = buildSessionMeta(routeKey)
     pruneSessionPickers()
     const token = randomUUID().slice(0, 8)
-    sessionPickers.set(token, { routeKey, sessions: list, currentId: rec?.sessionId, owners, origins, ts: Date.now() })
-    await sendCfgCard(routeKey, sessionsCard({ sessions: list, currentId: rec?.sessionId, owners, origins, page: 1, token }))
+    sessionPickers.set(token, { routeKey, sessions: list, currentId: rec?.sessionId, ts: Date.now() })
+    await sendCfgCard(routeKey, sessionsCard({ sessions: list, currentId: rec?.sessionId, owners, origins, titles, page: 1, token }))
     return true
   }
 
   if (cmd === 'clear') {
     await rejectAllPending(routeKey, '会话已清空')
     scheduler.cancel(routeKey)
+    const curRec = store.get(routeKey)
+    if ((active.get(routeKey)?.busy || scheduler.isBusy(routeKey)) && curRec?.sessionId) {
+      await acp.cancel(curRec.sessionId).catch(() => {})
+    }
     // 等正在加载中的同窗口会话收尾，避免并发新建/关闭竞态
     await sessionFlight.wait(routeKey).catch(() => {})
     const oldCfg = takeCfgCard(routeKey)
@@ -1392,7 +1421,8 @@ async function handleCommand(routeKey, raw) {
     const oldSt = rec?.sessionId ? acp.session(rec.sessionId) : null
     const prevModel = currentModelId(oldSt) || rec?.model || null
     const prevEffort = (oldSt ? currentEffort(oldSt) : null) || rec?.effort || rec?.lastEffort || null
-    const oldTitle = rec?.title ? `「${rec.title}」` : (rec?.sessionId ? '当前会话' : '')
+    const resolvedTitle = rec?.title || (rec?.sessionId ? store.titleOf(rec.sessionId) : '')
+    const oldTitle = resolvedTitle ? `「${resolvedTitle}」` : (rec?.sessionId ? '当前会话' : '')
     if (rec?.sessionId) {
       if (sidToRoute.get(rec.sessionId) === routeKey) {
         await acp.closeSession(rec.sessionId).catch(() => {})
@@ -1424,7 +1454,7 @@ async function handleCommand(routeKey, raw) {
     const lastAt = lastUsed.get(routeKey)
     const idleMin = lastAt ? Math.round((Date.now() - lastAt) / 60000) : null
     await bridge.sendCard(chatId, statusCard({
-      title: rec?.title || '',
+      title: rec?.title || (rec?.sessionId ? store.titleOf(rec.sessionId) : ''),
       botName: botLabel(appId),
       botCount: bots.size,
       sessionId: rec?.sessionId || '',
@@ -1440,7 +1470,7 @@ async function handleCommand(routeKey, raw) {
       sessionCount: sidToRoute.size,
       idleMin,
       idleMaxMin: Math.round(IDLE_MS / 60000),
-      startedAt: started.toISOString().slice(0, 16).replace('T', ' '),
+      startedAt: localDateTimeStr(started),
     }))
     return true
   }
@@ -1477,12 +1507,19 @@ async function handleCommand(routeKey, raw) {
   }
 
   if (cmd === 'rename') {
-    if (!arg) {
+    const clean = String(arg || '').trim().slice(0, 60)
+    if (!clean) {
       await bridge.sendText(chatId, '用法：/rename 短名')
       return true
     }
-    store.patch(routeKey, { title: arg })
-    await bridge.sendText(chatId, `标题已改为 ${arg}`)
+    const rec = store.get(routeKey)
+    if (!rec?.sessionId) {
+      await bridge.sendText(chatId, '当前窗口还没有会话，先发一句话再改名')
+      return true
+    }
+    store.setTitle(rec.sessionId, clean)
+    store.patch(routeKey, { title: clean })
+    await bridge.sendText(chatId, `标题已改为 ${clean}`)
     return true
   }
 
@@ -1528,12 +1565,12 @@ async function onCardAction(appId, data) {
   }
 
   if (act === 'cfg') {
-    const st = await getSession(routeKey)
-    const sid = st.sessionId
-    const prevRec = store.get(routeKey)
-    const freshBefore = acp.session(sid) || st
-    const prevEffort = currentEffort(freshBefore) || prevRec?.effort || prevRec?.lastEffort || null
-    try {
+    const applyCfg = async () => {
+      const st = await getSession(routeKey)
+      const sid = st.sessionId
+      const prevRec = store.get(routeKey)
+      const freshBefore = acp.session(sid) || st
+      const prevEffort = currentEffort(freshBefore) || prevRec?.effort || prevRec?.lastEffort || null
       if (action.id === 'model' && action.v) {
         await acp.setConfig(sid, 'model', action.v)
         const afterModel = acp.session(sid) || freshBefore
@@ -1547,39 +1584,72 @@ async function onCardAction(appId, data) {
         await acp.setConfig(sid, 'thought_level', action.v)
         log('[config] 强度 →', logTag(routeKey), action.v)
       }
+      const fresh = acp.session(sid)
+      bumpModelEpoch(routeKey)
+      saveSessionPrefs(routeKey, fresh)
+      const view = modelView(fresh)
+      const effort = currentEffort(fresh)
+      const effortLine = formatEffortText(fresh, view, effort, action.id === 'model' ? prevEffort : null)
+      const locked = lockedCard({
+        title: action.id === 'thought_level' ? '强度已切换' : '模型已切换',
+        body: `**${view.model}** · ${effortLine}`,
+        template: 'turquoise',
+      })
+      const toastText = action.id === 'thought_level'
+        ? `强度已切到 ${EFFORT_LABEL[action.v] || action.v}`
+        : `模型已切到 ${view.model}（${view.effort || '不分档'}）`
+      return { locked, toastText }
+    }
+
+    // 会话已热加载在内存时同步秒切；若会话已被空闲回收（需 loadSession），先回「正在切换」防撞飞书 3 秒回调超时
+    const curRec = store.get(routeKey)
+    const isWarm = Boolean(curRec?.sessionId && acp.session(curRec.sessionId) && !sessionFlight.has(routeKey))
+    if (!isWarm) {
+      const targetMsgId = takeCfgCard(routeKey) || cardMsgId
+      setTimeout(async () => {
+        try {
+          const { locked } = await applyCfg()
+          if (targetMsgId) await bridge.editCard(targetMsgId, locked).catch(() => {})
+        } catch (err) {
+          log('[config] 切换失败', logTag(routeKey), action.id, action.v, err.message)
+          if (targetMsgId) {
+            await bridge.editCard(targetMsgId, lockedCard({
+              title: '切换失败',
+              body: `切换失败：${err.message}`,
+              template: 'red',
+            })).catch(() => {})
+          }
+        }
+      }, 0)
+      const switching = lockedCard({
+        title: '正在切换',
+        body: action.id === 'thought_level' ? '正在恢复会话并切换思考强度…' : '正在恢复会话并切换模型…',
+        template: 'blue',
+      })
+      return { toast: { type: 'info', content: '正在切换' }, card: { type: 'raw', data: switching } }
+    }
+
+    try {
+      const { locked, toastText } = await applyCfg()
+      collapseCfgCard(routeKey, cardMsgId, locked)
+      return { toast: { type: 'success', content: toastText }, card: { type: 'raw', data: locked } }
     } catch (err) {
       log('[config] 切换失败', logTag(routeKey), action.id, action.v, err.message)
       return { toast: { type: 'error', content: `切换失败：${err.message}` } }
     }
-
-    const fresh = acp.session(sid)
-    bumpModelEpoch(routeKey)
-    saveSessionPrefs(routeKey, fresh)
-    const view = modelView(fresh)
-    const effort = currentEffort(fresh)
-    const effortLine = formatEffortText(fresh, view, effort, action.id === 'model' ? prevEffort : null)
-    const locked = lockedCard({
-      title: action.id === 'thought_level' ? '强度已切换' : '模型已切换',
-      body: `**${view.model}** · ${effortLine}`,
-      template: 'turquoise',
-    })
-    collapseCfgCard(routeKey, cardMsgId, locked)
-    const toastText = action.id === 'thought_level'
-      ? `强度已切到 ${EFFORT_LABEL[action.v] || action.v}`
-      : `模型已切到 ${view.model}（${view.effort || '不分档'}）`
-    return { toast: { type: 'success', content: toastText }, card: { type: 'raw', data: locked } }
   }
 
   if (act === 'sessions_page') {
     const cache = action.token ? sessionPickers.get(String(action.token)) : null
     if (!cache || cache.routeKey !== routeKey) return { toast: { type: 'info', content: '卡片已过期，请重发 /resume' } }
     const page = Number(action.p) || 1
-    const { owners, origins } = buildSessionMeta(routeKey)
+    const { owners, origins, titles } = buildSessionMeta(routeKey)
     const card = sessionsCard({
       sessions: cache.sessions,
       currentId: cache.currentId,
       owners,
       origins,
+      titles,
       page,
       token: String(action.token),
     })
@@ -1629,7 +1699,7 @@ async function onCardAction(appId, data) {
           }
           const st = await acp.loadSession(sid, { cwd: cfg.agyCwd, mcpServers: mcpServersFor(routeKey) })
           sidToRoute.set(sid, routeKey)
-          const title = action.title || st?.title || ''
+          const title = store.titleOf(sid) || action.title || st?.title || ''
           store.set(routeKey, { sessionId: sid, title })
           await acp.waitForCommands(sid, { timeout: 3000 })
           const inheritedModel = prevModel || currentModelId(st)
@@ -1644,7 +1714,7 @@ async function onCardAction(appId, data) {
           touch(routeKey)
           return cur
         })
-        const title = action.title || fresh?.title || ''
+        const title = store.titleOf(sid) || action.title || fresh?.title || ''
         const view = modelView(fresh)
         const effort = currentEffort(fresh)
         const effortLine = formatEffortText(fresh, view, effort, prevEffort)
@@ -1870,21 +1940,18 @@ async function main() {
   })
 }
 
-process.on('SIGTERM', () => {
-  log('收到 SIGTERM，收尾')
+function shutdown(sig) {
+  shuttingDown = true
+  log(`收到 ${sig}，收尾`)
   store.flush()
   outboundMcp.close().catch(() => {})
   acp.close()
   for (const b of bots.values()) b.lark.stop()
   process.exit(0)
-})
-process.on('SIGINT', () => {
-  store.flush()
-  outboundMcp.close().catch(() => {})
-  acp.close()
-  for (const b of bots.values()) b.lark.stop()
-  process.exit(0)
-})
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('SIGINT', () => shutdown('SIGINT'))
 
 main().catch((err) => {
   log('启动失败', err?.stack || err?.message || String(err))
